@@ -4,7 +4,7 @@
 [project]
 site_name = "agent-sandbox"
 site_description = "Sandboxed containers for running coding agents with full permissions, without handing them your machine or your network."
-site_url = "https://industrial-math.github.io/agent-sandbox/"
+site_url = "https://www.industrial-mathematics.org/agent-sandbox/"
 repo_url = "https://github.com/industrial-math/agent-sandbox"
 repo_name = "industrial-math/agent-sandbox"
 edit_uri = "edit/main/docs/"

@@ -8,7 +8,7 @@ Sandboxed containers for running Claude Code or OpenAI Codex (and similar coding
 with `--dangerously-skip-permissions` / `--yolo`, without handing them your machine or your
 network.
 
-**Documentation: https://industrial-math.github.io/agent-sandbox/**
+**Documentation: https://www.industrial-mathematics.org/agent-sandbox/**
 
 - **Small images per language:** `minimal`, `node`, `julia`, `octave` or `full`, all with
   Python (uv). Each comes headless or as `-utils` with a virtual display and headless
@@ -55,7 +55,7 @@ systemctl --user enable --now podman-auto-update.timer
 podman exec -it -u agent web claude               # first time: log in
 ```
 
-Details: [Quick start with Quadlet](https://industrial-math.github.io/agent-sandbox/getting-started/quadlet/).
+Details: [Quick start with Quadlet](https://www.industrial-mathematics.org/agent-sandbox/getting-started/quadlet/).
 
 ## Quick start: Docker / Podman Compose
 
@@ -70,18 +70,18 @@ docker compose up -d
 docker compose exec -u agent agent claude # first time: log in
 ```
 
-Details: [Quick start with Compose](https://industrial-math.github.io/agent-sandbox/getting-started/compose/).
+Details: [Quick start with Compose](https://www.industrial-mathematics.org/agent-sandbox/getting-started/compose/).
 
 ## Documentation
 
 | | |
 |---|---|
-| [Getting started](https://industrial-math.github.io/agent-sandbox/getting-started/) | Choosing a deployment, an image and a coding agent |
-| [Concepts](https://industrial-math.github.io/agent-sandbox/concepts/) | Images and layers, the gateway, add-ons, what's isolated |
-| [Deployment](https://industrial-math.github.io/agent-sandbox/deployment/) | Quadlet, Compose, Tailscale exit node, updates |
-| [Add-ons](https://industrial-math.github.io/agent-sandbox/addons/) | claude-code, codex, github-app, git-remote, notify, gpu-local, gpu-remote, slurm |
-| [Reference](https://industrial-math.github.io/agent-sandbox/reference/) | `setup.sh`, `build.sh`, env files, allowlists, paths and volumes |
-| [Troubleshooting](https://industrial-math.github.io/agent-sandbox/guides/troubleshooting/) | Common errors and their fixes |
+| [Getting started](https://www.industrial-mathematics.org/agent-sandbox/getting-started/) | Choosing a deployment, an image and a coding agent |
+| [Concepts](https://www.industrial-mathematics.org/agent-sandbox/concepts/) | Images and layers, the gateway, add-ons, what's isolated |
+| [Deployment](https://www.industrial-mathematics.org/agent-sandbox/deployment/) | Quadlet, Compose, Tailscale exit node, updates |
+| [Add-ons](https://www.industrial-mathematics.org/agent-sandbox/addons/) | claude-code, codex, github-app, git-remote, notify, gpu-local, gpu-remote, slurm |
+| [Reference](https://www.industrial-mathematics.org/agent-sandbox/reference/) | `setup.sh`, `build.sh`, env files, allowlists, paths and volumes |
+| [Troubleshooting](https://www.industrial-mathematics.org/agent-sandbox/guides/troubleshooting/) | Common errors and their fixes |
 
 The sources are in [`docs/`](docs/); `zensical serve` previews them locally.
 

@@ -3,4 +3,4 @@
 [docs]
 about = "an open source project for running coding agents in sandboxed containers"
 audience = "people who deploy and run agent-sandbox on their own Linux machines"
-url = "https://industrial-math.github.io/agent-sandbox/"
+url = "https://www.industrial-mathematics.org/agent-sandbox/"
