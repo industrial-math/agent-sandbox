@@ -3,5 +3,5 @@
 Push notifications from the sandbox.
 
 The documentation for this add-on (setup, settings, use, troubleshooting) is on the docs
-site: [notify](https://industrial-mathematics-group.github.io/agent-sandbox/addons/notify/) (source:
+site: [notify](https://industrial-math.github.io/agent-sandbox/addons/notify/) (source:
 [docs/addons/notify.md](../../docs/addons/notify.md)).
