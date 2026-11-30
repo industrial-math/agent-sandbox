@@ -3,5 +3,5 @@
 A GPU on the machine that runs the sandbox.
 
 The documentation for this add-on (setup, settings, use, troubleshooting) is on the docs
-site: [gpu-local](https://industrial-mathematics-group.github.io/agent-sandbox/addons/gpu-local/) (source:
+site: [gpu-local](https://www.industrial-mathematics.org/agent-sandbox/addons/gpu-local/) (source:
 [docs/addons/gpu-local.md](../../docs/addons/gpu-local.md)).

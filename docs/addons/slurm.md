@@ -20,7 +20,7 @@ jobs are invisible to it.
 
 ## Setup
 
-The files mentioned below (`server/`, the env example) are in [`addons/slurm/`](https://github.com/industrial-mathematics-group/agent-sandbox/tree/main/addons/slurm) of the repository.
+The files mentioned below (`server/`, the env example) are in [`addons/slurm/`](https://github.com/industrial-math/agent-sandbox/tree/main/addons/slurm) of the repository.
 
 Paths are for the Quadlet setup with instance name `agent`; for Compose, put the same
 files next to `deploy/compose/compose.yaml` (`slurm-ssh/`, `slurm.env`).

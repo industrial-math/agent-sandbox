@@ -18,7 +18,7 @@ Currently Julia only (`Pkg.test`, `Pkg.instantiate`, `julia script.jl`).
 
 ## Setup
 
-The files mentioned below (`server/`, the env example) are in [`addons/gpu-remote/`](https://github.com/industrial-mathematics-group/agent-sandbox/tree/main/addons/gpu-remote) of the repository.
+The files mentioned below (`server/`, the env example) are in [`addons/gpu-remote/`](https://github.com/industrial-math/agent-sandbox/tree/main/addons/gpu-remote) of the repository.
 
 Paths below are for the Quadlet setup with instance name `agent`
 (`~/.config/agent-sandbox/agent/`); for Compose, put the same files next to

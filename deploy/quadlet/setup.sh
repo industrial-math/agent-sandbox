@@ -38,7 +38,7 @@
 #                        volume (default: ~SANDBOX_USER/.config/agent-sandbox/codex, shared)
 #   --memory SIZE --cpus N   container limits (default: 16g, min(8, nproc))
 #   --registry REG       image registry (default: $AGENT_SANDBOX_REGISTRY or
-#                        ghcr.io/industrial-mathematics-group;
+#                        ghcr.io/industrial-math;
 #                        use "localhost" for images built with ./build.sh)
 #   --sandbox-user USER  run the containers as this user (default: agent-sandbox;
 #                        "$USER" = your own account, no isolation between you and it)
@@ -71,7 +71,7 @@ CLAUDE_CONFIG=agent-sandbox-claude
 CODEX_CONFIG=
 MEMORY=16g
 CPUS=$(n=$(nproc 2>/dev/null || echo 8); [ "$n" -lt 8 ] && echo "$n" || echo 8)   # 8, or fewer on smaller hosts
-REGISTRY=${AGENT_SANDBOX_REGISTRY:-ghcr.io/industrial-mathematics-group}
+REGISTRY=${AGENT_SANDBOX_REGISTRY:-ghcr.io/industrial-math}
 SANDBOX_USER=agent-sandbox
 HOST_SETUP=1
 DRY=0

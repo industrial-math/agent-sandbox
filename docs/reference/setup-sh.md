@@ -37,7 +37,7 @@ setup is skipped for them unless you pass `--host-setup`.
 | `--codex-config SRC` | `~SANDBOX_USER/.config/agent-sandbox/codex` | `~/.codex` of the codex add-on: an absolute host folder or a named volume. |
 | `--memory SIZE` | `16g` | Memory limit of the agent container. |
 | `--cpus N` | `min(8, nproc)` | CPU limit of the agent container. |
-| `--registry REG` | `$AGENT_SANDBOX_REGISTRY`, else `ghcr.io/industrial-mathematics-group` | Image registry: another `ghcr.io/OWNER` for your own builds, `localhost` for images built with `./build.sh`. |
+| `--registry REG` | `$AGENT_SANDBOX_REGISTRY`, else `ghcr.io/industrial-math` | Image registry: another `ghcr.io/OWNER` for your own builds, `localhost` for images built with `./build.sh`. |
 | `--sandbox-user USER` | `agent-sandbox` | Run the containers as this user. `"$USER"` = your own account, no isolation between you and it. |
 | `--no-host-setup` | | Skip the subuid/linger/groups/ACL/SELinux steps. |
 | `--host-setup` | | Do them (for `show`/`add-addon`/`remove-addon`). |

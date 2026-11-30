@@ -79,7 +79,7 @@ add-ons download them when a container starts.
 ## License
 
 The files in the repository are MIT licensed
-([LICENSE](https://github.com/industrial-mathematics-group/agent-sandbox/blob/main/LICENSE)).
+([LICENSE](https://github.com/industrial-math/agent-sandbox/blob/main/LICENSE)).
 The images contain third-party software under its own licenses, and Claude Code and Codex
 are downloaded at runtime under their vendors' terms; see
-[NOTICE](https://github.com/industrial-mathematics-group/agent-sandbox/blob/main/NOTICE).
+[NOTICE](https://github.com/industrial-math/agent-sandbox/blob/main/NOTICE).
