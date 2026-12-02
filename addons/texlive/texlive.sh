@@ -140,6 +140,44 @@ need_current() {
     [ -n "$current" ] || die "no TeX Live in this volume yet: run texlive.sh install first"
     export PATH="$root/current/bin/$arch:$PATH"
 }
+# XeTeX finds fonts through fontconfig, also while its formats are built: without
+# fontconfig in this container, fmtutil silently skips the xetex formats
+ensure_fontconfig() {
+    command -v fc-cache >/dev/null && [ -e /etc/fonts/fonts.conf ] && return 0
+    echo "Installing fontconfig into the one-shot container ..."
+    { apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends fontconfig; } >/dev/null \
+        || die "could not install fontconfig (needed for the xetex formats); use an --image that has it"
+}
+# After every change: formats that are missing (fmtutil skips one when its engine
+# fails), and the fontconfig snippet + font cache that make the TeX Live fonts
+# findable by name for XeTeX. The sandboxes link the snippet into /etc/fonts/conf.d
+# at start and read the prebuilt cache from the volume.
+finish() {
+    local conf=$root/fontconfig/texlive.conf
+    export PATH="$root/current/bin/$arch:$PATH"
+    fmtutil-sys --missing >/dev/null 2>&1 || true
+    if command -v xelatex >/dev/null && ! kpsewhich -engine=xetex -progname=xelatex xelatex.fmt >/dev/null; then
+        echo "WARN: the xelatex format could not be built; run texlive.sh shell, then fmtutil-sys --byfmt xelatex to see why." >&2
+    fi
+    mkdir -p "$root/fontconfig"
+    cat > "$conf.tmp" <<CONF
+<?xml version="1.0"?>
+<!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
+<!-- Written by addons/texlive/texlive.sh: the TeX Live fonts for fontconfig (XeTeX) -->
+<fontconfig>
+  <dir>$root/current/texmf-dist/fonts/opentype</dir>
+  <dir>$root/current/texmf-dist/fonts/truetype</dir>
+  <dir>$root/texmf-local/fonts/opentype</dir>
+  <dir>$root/texmf-local/fonts/truetype</dir>
+  <cachedir>$root/fontconfig/cache</cachedir>
+</fontconfig>
+CONF
+    mv "$conf.tmp" "$conf"
+    # Only these folders, cached only in the volume
+    FONTCONFIG_FILE=$conf fc-cache -f >/dev/null 2>&1 \
+        || echo "WARN: fc-cache failed; XeTeX in the sandboxes scans the TeX Live fonts on first use instead." >&2
+    echo "Fonts for XeTeX: $(FONTCONFIG_FILE=$conf fc-list : family | wc -l) font faces of TeX Live registered with fontconfig."
+}
 
 case "$cmd" in
 install)
@@ -202,6 +240,7 @@ tlpdbopt_autobackup 0
 tlpdbopt_install_docfiles 0
 tlpdbopt_install_srcfiles 0
 PROFILE
+    ensure_fontconfig
     echo "Installing TeX Live $year ($scheme) into $dir. This takes a while ..."
     perl "$src/install-tl" --profile "$tmp/texlive.profile" --repository "$repo"
     export PATH="$dir/bin/$arch:$PATH"
@@ -227,6 +266,7 @@ PROFILE
     echo "$scheme" > "$dir/.scheme"
     touch "$dir/.complete"
     ln -sfn "$year" "$root/current"
+    finish
     for old in "$root"/[0-9][0-9][0-9][0-9]; do
         [ -d "$old" ] && [ "$old" != "$dir" ] || continue
         echo "Removing the old release $old"
@@ -236,6 +276,7 @@ PROFILE
     ;;
 update)
     need_current
+    ensure_fontconfig
     log=$(mktemp)
     set +e
     tlmgr update --self --all 2>&1 | tee "$log"
@@ -247,11 +288,16 @@ update)
         echo "Run: texlive.sh install   (installs it next to TeX Live $current, then switches)"
     fi
     rm -f "$log"
+    finish
     exit "$rc"
     ;;
 tlmgr)
     need_current
-    tlmgr "$@"
+    ensure_fontconfig
+    rc=0
+    tlmgr "$@" || rc=$?
+    finish
+    exit "$rc"
     ;;
 info)
     need_current

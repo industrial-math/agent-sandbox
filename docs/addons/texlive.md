@@ -16,6 +16,13 @@ has the add-on:
 - Packages are added and updated on the host with `texlive.sh tlmgr …` /
   `texlive.sh update`. The agent can't change the installation, and it needs no
   network for TeX.
+- XeTeX looks fonts up by name through fontconfig. After every change, `texlive.sh`
+  builds any missing formats (`fmtutil-sys --missing`) and writes
+  `/opt/texlive/fontconfig/texlive.conf` (the TeX Live font folders) plus a prebuilt
+  font cache into the volume. The start hook links that file to
+  `/etc/fonts/conf.d/09-texlive.conf`, so `\setmainfont{TeX Gyre Pagella}` works in
+  `xelatex` too. The one-shot container installs fontconfig for this if its image lacks
+  it.
 - What TeX writes per user (the luaotfload font cache, `fmtutil --user` formats) goes to
   `~/.cache/texlive/<year>/` in the shared cache volume, so it is built once, not once
   per sandbox start.
@@ -132,6 +139,15 @@ so a single `.sty` can also live in the project.
     instance, which needs lingering (`setup.sh` enables it). Alternatively run it as
     the sandbox user itself (`sudo machinectl shell agent-sandbox@`, then
     `texlive.sh --sandbox-user agent-sandbox …` from a copy of the script).
+
+`I can't find the format file xelatex.fmt`, or XeTeX can't find a TeX Live font by name
+:   Installs made before fontconfig support lack the xetex formats and the font
+    snippet. Run `texlive.sh update` (it adds both) and restart the sandbox. If you
+    built `xelatex.fmt` yourself with `fmtutil-user`, delete that copy afterwards
+    (`rm -r ~/.cache/texlive/*/texmf-var/web2c` inside the sandbox): a user format
+    shadows the system one and breaks after the next update of XeTeX. If `xetex` needs
+    libraries the sandbox image lacks, the start log says so; use a `-utils` flavor
+    then.
 
 `checksum mismatch for install-tl-unx.tar.gz`
 :   The mirror was updating. Try again, or pick a mirror with `--mirror`.
