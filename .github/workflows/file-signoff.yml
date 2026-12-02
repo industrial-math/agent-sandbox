@@ -10,11 +10,12 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: write   # the badges branch
 
 jobs:
   file-signoff:
     uses: industrial-math/.github/.github/workflows/file-signoff.yml@main
     with:
       weight: lines                 # weight the badges by lines instead of files
-    #   aisignoff-version: "1.0.0rc1" # another release of aisignoff than the organisation's default
+    #   aisignoff-version: "0.28.4"   # another release of aisignoff than the organisation's
+    #   runs-on: private-runner       # a self-hosted runner (private repositories, see SETUP.md)
