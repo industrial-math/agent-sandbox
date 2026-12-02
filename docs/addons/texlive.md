@@ -142,7 +142,13 @@ so a single `.sty` can also live in the project.
 
 `I can't find the format file xelatex.fmt`, or XeTeX can't find a TeX Live font by name
 :   Installs made before fontconfig support lack the xetex formats and the font
-    snippet. Run `texlive.sh update` (it adds both) and restart the sandbox. If you
+    snippet. Run `texlive.sh update` (it adds both). The sandbox side (linking the
+    snippet into `/etc/fonts/conf.d`) is the add-on's start hook, which `setup.sh`
+    copied when the add-on was enabled: refresh it from the current checkout with
+    `./setup.sh add-addon <name> texlive` (Quadlet; Compose mounts the checkout
+    directly), then restart the sandbox. The start log should show
+    `texlive: TeX Live fonts registered with fontconfig`, and `fc-list | grep -i gyre`
+    should list the TeX Gyre fonts. If you
     built `xelatex.fmt` yourself with `fmtutil-user`, delete that copy afterwards
     (`rm -r ~/.cache/texlive/*/texmf-var/web2c` inside the sandbox): a user format
     shadows the system one and breaks after the next update of XeTeX. If `xetex` needs
