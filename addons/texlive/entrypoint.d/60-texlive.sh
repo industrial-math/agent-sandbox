@@ -44,7 +44,11 @@ texlive_fonts() {
         return 0
     fi
     if [ -d /etc/fonts/conf.d ]; then
-        ln -sfn "$conf" /etc/fonts/conf.d/09-texlive.conf
+        if ln -sfn "$conf" /etc/fonts/conf.d/09-texlive.conf; then
+            echo "texlive: TeX Live fonts registered with fontconfig (/etc/fonts/conf.d/09-texlive.conf)"
+        else
+            echo "WARN: texlive: could not write /etc/fonts/conf.d; XeTeX finds TeX Live fonts only by file name." >&2
+        fi
     elif [ ! -e /etc/fonts/fonts.conf ]; then
         # No fontconfig in the image: a minimal configuration for XeTeX
         install -d -m 0755 /etc/fonts
@@ -57,6 +61,7 @@ texlive_fonts() {
   <cachedir prefix="xdg">fontconfig</cachedir>
 </fontconfig>
 FONTS
+        echo "texlive: TeX Live fonts registered with fontconfig (/etc/fonts/fonts.conf)"
     fi
 }
 texlive_setup || echo "WARN: texlive: setup failed; add-on inactive." >&2

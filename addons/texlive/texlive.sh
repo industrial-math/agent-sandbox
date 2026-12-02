@@ -177,6 +177,7 @@ CONF
     FONTCONFIG_FILE=$conf fc-cache -f >/dev/null 2>&1 \
         || echo "WARN: fc-cache failed; XeTeX in the sandboxes scans the TeX Live fonts on first use instead." >&2
     echo "Fonts for XeTeX: $(FONTCONFIG_FILE=$conf fc-list : family | wc -l) font faces of TeX Live registered with fontconfig."
+    echo "The sandboxes pick them up at their next start (start hook of the add-on: refresh it with setup.sh add-addon <name> texlive if the instance was set up from an older checkout)."
 }
 
 case "$cmd" in
