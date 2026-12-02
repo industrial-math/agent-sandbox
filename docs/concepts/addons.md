@@ -6,7 +6,7 @@ There are two kinds of add-ons:
   flavors and ROCm. You get them by picking a flavor that has them, or by building your own
   chain in `build.sh`. See [Images](images.md).
 - **Specific add-ons** (`addons/`) are switched on per instance: the coding agents, Git
-  access, notifications, GPUs and clusters. The rest of this page is about them; the list
+  access, notifications, GPUs, clusters and LaTeX. The rest of this page is about them; the list
   is in the [add-on reference](../addons/index.md).
 
 ## How an add-on is mounted
@@ -19,10 +19,11 @@ An add-on folder can contain:
 | `libexec/` | Helpers for its start-up hooks (e.g. the Claude Code installer) |
 | `claude.md` | Its fragment of the agent's environment notes |
 | `entrypoint.d/` | Start-up hooks, run as root before the entrypoint drops to `agent` |
-| `<name>.env.example` | Its settings file |
+| `<name>.env.example` | Its settings file (texlive has none) |
 | `quadlet/` | Drop-ins for the agent unit (and `quadlet/gateway/` for the gateway unit) |
 | `compose.yaml` | Compose overlay |
 | `server/` | Code that runs on a remote machine (gpu-remote, slurm) |
+| `texlive.sh` | Installs and updates TeX Live on the host (texlive) |
 
 At start, the add-on's `bin/`, `libexec/`, `claude.md` and `entrypoint.d/` are mounted
 read-only into `/opt/agent-sandbox/addons/<name>/` of the agent container. The entrypoint
@@ -87,10 +88,10 @@ In short, for add-on `<addon>` and instance `<name>`, as the sandbox user:
 
 1. copy `bin/`, `libexec/`, `claude.md` and `entrypoint.d/` (whichever exist) to
    `~/.config/agent-sandbox/addons/<addon>/`,
-2. copy `<addon>.env.example` to `~/.config/agent-sandbox/<name>/<addon>.env` (mode 600),
+2. copy `<addon>.env.example` (if any) to `~/.config/agent-sandbox/<name>/<addon>.env` (mode 600),
 3. copy `quadlet/*.conf` to `<name>.container.d/` and `quadlet/gateway/*.conf` (if any) to
    `<name>-gateway.container.d/`,
-4. copy `deploy/quadlet/addon-gateway.conf` to
+4. if it has an env file, copy `deploy/quadlet/addon-gateway.conf` to
    `<name>-gateway.container.d/50-addon-<addon>.conf`,
 
 replacing the `@...@` placeholders (`@ADDON_DIR@`, `@CONFIG_DIR@`, `@NAME@`, `@ADDON@`)

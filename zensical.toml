@@ -41,6 +41,7 @@ nav = [
     "addons/gpu-local.md",
     "addons/gpu-remote.md",
     "addons/slurm.md",
+    "addons/texlive.md",
   ] },
   { "Guides" = [
     "guides/network-allowlist.md",

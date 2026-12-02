@@ -284,6 +284,7 @@ g_step_addons() {
                 notify)      items+=("$a" "Push notifications when the agent needs you" "$on") ;;
                 slurm)       items+=("$a" "Jobs on an HPC cluster (Slurm, over SSH)" "$on") ;;
                 gpu-remote)  items+=("$a" "Tests on a remote GPU server (over SSH)" "$on") ;;
+                texlive)     items+=("$a" "LaTeX from a shared TeX Live (install: addons/texlive/texlive.sh)" "$on") ;;
                 *)           items+=("$a" "" "$on") ;;
             esac
         done

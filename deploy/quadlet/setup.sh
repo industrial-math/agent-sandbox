@@ -30,7 +30,8 @@
 #                        plain: published on 127.0.0.1:N of the host; tailscale: open on the tailnet
 #   --gpu amd|nvidia     local GPU (amd switches to the -rocm image)
 #   --addon NAME         add-on: claude-code, codex, gpu-remote, slurm, git-remote, notify,
-#                        github-app (repeatable). Its hosts are allowlisted in the gateway automatically.
+#                        github-app, texlive (repeatable). Its hosts are allowlisted in the
+#                        gateway automatically.
 #                        claude-code is added unless claude-code or codex is given.
 #   --claude-config SRC  ~/.claude of the claude-code add-on: a named volume or an absolute
 #                        host folder (default: volume agent-sandbox-claude, shared by instances)
@@ -76,9 +77,9 @@ SANDBOX_USER=agent-sandbox
 HOST_SETUP=1
 DRY=0
 INTERACTIVE=0
-ALL_ADDONS=(claude-code codex gpu-remote slurm git-remote notify github-app)
+ALL_ADDONS=(claude-code codex gpu-remote slurm git-remote notify github-app texlive)
 
-usage() { sed -n '2,55p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,56p' "$0" | sed 's/^# \{0,1\}//'; }
 die() { echo "ERROR: $*" >&2; exit 1; }
 
 # ---------------------------------------------------------------------------
@@ -212,6 +213,7 @@ esac
 # Sorted and unique, so drop-ins and messages come in a stable order
 mapfile -t ADDONS < <(printf '%s\n' "${ADDONS[@]}" | sort -u)
 has_addon() { case " ${ADDONS[*]} " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
+has_env() { [ -f "$REPO/addons/$1/$1.env.example" ]; }   # add-on with a settings file
 config_src_ok() { [[ "$1" =~ ^/[^:,[:space:]]*$ || "$1" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]]; }
 config_src_ok "$CLAUDE_CONFIG" || die "--claude-config: a volume name or an absolute path without ':' or ','"
 [ -z "$CODEX_CONFIG" ] || config_src_ok "$CODEX_CONFIG" || die "--codex-config: a volume name or an absolute path without ':' or ','"
@@ -286,7 +288,7 @@ if [ "$CMD" = show ]; then
     echo "  add-ons     ${ADDONS[*]:-(none)}"
     if has_addon claude-code; then echo "  ~/.claude   $CLAUDE_CONFIG"; fi
     if has_addon codex; then echo "  ~/.codex    $CODEX_CONFIG"; fi
-    echo "  config      ${CONFIG_DIR/#$SB_HOME/\~}/ (gateway.env, extra.list$(printf ', %s.env' "${ADDONS[@]}"))"
+    echo "  config      ${CONFIG_DIR/#$SB_HOME/\~}/ (gateway.env, extra.list$(for a in "${ADDONS[@]}"; do has_env "$a" && printf ', %s.env' "$a"; done))"
     echo
     echo "Same instance again (keeps the env files):"
     echo "  $(setup_cmdline)"
@@ -430,6 +432,7 @@ for a in "${ADDONS[@]}"; do
         git-remote) dropins+=("$REPO/addons/git-remote/quadlet/32-git-remote.conf") ;;
         notify)     dropins+=("$REPO/addons/notify/quadlet/33-notify.conf") ;;
         github-app) dropins+=("$REPO/addons/github-app/quadlet/34-github-app.conf") ;;
+        texlive)    dropins+=("$REPO/addons/texlive/quadlet/35-texlive.conf") ;;
     esac
     # The add-on's client (bin/: on PATH), helpers its hooks run as root (libexec/),
     # claude.md and start-up hooks, mounted read-only into the agent
@@ -445,6 +448,8 @@ for a in "${ADDONS[@]}"; do
         make_dir "$ADDON_DIR/$a/entrypoint.d"
         for f in "$REPO/addons/$a/entrypoint.d/"*.sh; do install_file 644 "$f" "$ADDON_DIR/$a/entrypoint.d/$(basename "$f")"; done
     fi
+    # Add-ons without settings (texlive) have no env file
+    has_env "$a" || continue
     env=$CONFIG_DIR/$a.env
     if exists "$env"; then echo "   keeping $env"; else install_file 600 "$REPO/addons/$a/$a.env.example" "$env"; fi
 done
@@ -467,6 +472,8 @@ done
 if [ ${#ADDONS[@]} -gt 0 ]; then
     make_dir "$UNIT_DIR/$NAME-gateway.container.d"
     for a in "${ADDONS[@]}"; do
+        # No settings, no hosts to allowlist (texlive)
+        has_env "$a" || continue
         render "$HERE/addon-gateway.conf" "$TMP/50-addon-$a.conf"
         sed -i "s/@ADDON@/$a/g" "$TMP/50-addon-$a.conf"
         install_file 644 "$TMP/50-addon-$a.conf" "$UNIT_DIR/$NAME-gateway.container.d/50-addon-$a.conf"
@@ -537,6 +544,7 @@ addon_hint() {   # what to fill in for an add-on
     local a=$1 c=${CONFIG_DIR/#$SB_HOME/\~}
     if ssh_addon "$a"; then echo "  nano $c/$a.env   # + SSH key in $c/${a%%-*}-ssh/ (addons/$a/README.md)"
     elif [ "$a" = codex ]; then echo "  # Codex login: copy your auth.json into ${CODEX_CONFIG/#$SB_HOME/\~}/ (addons/codex/README.md)"
+    elif [ "$a" = texlive ]; then echo "  # TeX Live, once per host, as your own user: addons/texlive/texlive.sh install (addons/texlive/README.md)"
     elif [ "$a" = github-app ]; then echo "  nano $c/github-app.env   # App ID, organization; App private key -> github-app.pem (addons/github-app/README.md)"
     elif [ "$a" != claude-code ]; then echo "  nano $c/$a.env   # host, token (addons/$a/README.md)"; fi
 }

@@ -38,5 +38,11 @@ enable one of these.
 | [gpu-remote](gpu-remote.md) | Julia tests on a remote GPU server, via a forced-command SSH gateway + bubblewrap | `--addon gpu-remote` | `addons/gpu-remote/compose.yaml` |
 | [slurm](slurm.md) | Jobs on an HPC cluster with capped resources, via a forced-command SSH gateway | `--addon slurm` | `addons/slurm/compose.yaml` |
 
+## Tools
+
+| Add-on | What | Quadlet | Compose |
+|---|---|---|---|
+| [texlive](texlive.md) | LaTeX: one TeX Live per host in a shared volume, mounted read-only; installed and updated on the host with `texlive.sh` | `--addon texlive` | `addons/texlive/compose.yaml` |
+
 On an existing Quadlet instance: `./setup.sh add-addon <name> <addon>` /
 `remove-addon`. In Compose, add the file to `COMPOSE_FILE` in `.env` or remove it.

@@ -1,0 +1,15 @@
+# texlive add-on:
+#   docker compose -f compose.yaml -f ../../addons/texlive/compose.yaml up -d
+# Paths are relative to deploy/compose (the first compose file's folder).
+# Install TeX Live into the volume first (it is external, so Compose won't start
+# without it):
+#   ../../addons/texlive/texlive.sh --engine docker install
+services:
+  agent:
+    volumes:
+      - ../../addons/texlive:/opt/agent-sandbox/addons/texlive:ro
+      # TeX Live, shared by all sandboxes, read-only
+      - texlive:/opt/texlive:ro
+
+volumes:
+  texlive: { name: agent-sandbox-texlive, external: true }
