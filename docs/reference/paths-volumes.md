@@ -28,6 +28,7 @@ All named volumes have fixed names and are shared by every instance on the machi
 | `agent-sandbox-npm` | `/home/agent/.npm` | npm (node, full) |
 | `agent-sandbox-uv-python` | `/home/agent/.local/share/uv` | uv-managed Python interpreters |
 | `agent-sandbox-julia-depot` | `/home/agent/.julia` | Julia depot (julia, full) |
+| `agent-sandbox-texlive` | `/opt/texlive` (read-only) | TeX Live, written only by `addons/texlive/texlive.sh` on the host (texlive) |
 | `agent-sandbox-octave` | `/home/agent/.local/share/octave` | Octave Forge packages (octave) |
 | `<name>-tailscale-state` | `/var/lib/tailscale` (gateway) | Tailscale node state |
 

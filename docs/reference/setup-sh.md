@@ -32,7 +32,7 @@ setup is skipped for them unless you pass `--host-setup`.
 | `--profiles LIST` | `python` + the flavor's language | Allowlists besides base, e.g. `julia,python`. |
 | `--port N` | | Publish/open a TCP port for dev servers (repeatable). Plain: on `127.0.0.1:N` of the host; Tailscale: open on the tailnet. |
 | `--gpu amd\|nvidia` | | Local GPU (`amd` switches to the `-rocm` image), see [gpu-local](../addons/gpu-local.md). |
-| `--addon NAME` | `claude-code` | Add-on: `claude-code`, `codex`, `gpu-remote`, `slurm`, `git-remote`, `notify`, `github-app` (repeatable). `claude-code` is added unless `claude-code` or `codex` is given. |
+| `--addon NAME` | `claude-code` | Add-on: `claude-code`, `codex`, `gpu-remote`, `slurm`, `git-remote`, `notify`, `github-app`, `texlive` (repeatable). `claude-code` is added unless `claude-code` or `codex` is given. |
 | `--claude-config SRC` | volume `agent-sandbox-claude` | `~/.claude` of the claude-code add-on: a named volume or an absolute host folder. |
 | `--codex-config SRC` | `~SANDBOX_USER/.config/agent-sandbox/codex` | `~/.codex` of the codex add-on: an absolute host folder or a named volume. |
 | `--memory SIZE` | `16g` | Memory limit of the agent container. |
@@ -54,7 +54,7 @@ taking them as options:
 2. **Image**: registry, language (`minimal`, `node`, `julia`, `octave`, `full`) and
    variant (headless, `-utils`, or `-rocm` for `full`), then the workspace folder.
 3. **Add-ons**: a checklist of `claude-code`, `codex`, `github-app`, `git-remote`,
-   `notify`, `slurm` and `gpu-remote`, with at least one coding agent. Then where
+   `notify`, `slurm`, `gpu-remote` and `texlive`, with at least one coding agent. Then where
    `~/.claude` / `~/.codex` live for the agents you picked.
 4. **Hardware**: memory and CPU limits of the agent container (it shows what the host
    has) and a local GPU (none, AMD, NVIDIA).
