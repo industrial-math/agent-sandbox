@@ -27,7 +27,37 @@ texlive_setup() {
         fi
         ln -s "$f" "/opt/agent-sandbox/bin/$name" && n=$((n + 1))
     done
+    texlive_fonts
     echo "texlive: TeX Live $(readlink /opt/texlive/current), $n commands on PATH"
 }
+# XeTeX looks fonts up by name through fontconfig. texlive.sh writes a snippet with
+# the TeX Live font folders and a prebuilt cache into the volume; register it.
+texlive_fonts() {
+    local conf=/opt/texlive/fontconfig/texlive.conf missing
+    [ -x /opt/texlive/current/bin/"$arch"/xetex ] || return 0
+    missing=$(ldd /opt/texlive/current/bin/"$arch"/xetex 2>/dev/null | awk '/not found/ {print $1}' | tr '\n' ' ')
+    if [ -n "$missing" ]; then
+        echo "WARN: texlive: xelatex needs libraries this image lacks ($missing); use a -utils flavor for XeTeX." >&2
+    fi
+    if [ ! -r "$conf" ]; then
+        echo "WARN: texlive: no $conf; run addons/texlive/texlive.sh update on the host so XeTeX finds TeX Live fonts by name." >&2
+        return 0
+    fi
+    if [ -d /etc/fonts/conf.d ]; then
+        ln -sfn "$conf" /etc/fonts/conf.d/09-texlive.conf
+    elif [ ! -e /etc/fonts/fonts.conf ]; then
+        # No fontconfig in the image: a minimal configuration for XeTeX
+        install -d -m 0755 /etc/fonts
+        cat > /etc/fonts/fonts.conf <<'FONTS'
+<?xml version="1.0"?>
+<!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
+<fontconfig>
+  <dir>/usr/share/fonts</dir>
+  <include ignore_missing="yes">/opt/texlive/fontconfig/texlive.conf</include>
+  <cachedir prefix="xdg">fontconfig</cachedir>
+</fontconfig>
+FONTS
+    fi
+}
 texlive_setup || echo "WARN: texlive: setup failed; add-on inactive." >&2
-unset -f texlive_setup
+unset -f texlive_setup texlive_fonts
