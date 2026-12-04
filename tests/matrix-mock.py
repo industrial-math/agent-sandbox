@@ -71,6 +71,13 @@ class H(BaseHTTPRequestHandler):
             return self.reply(404, {"errcode": "M_NOT_FOUND", "error": "not encrypted"})
         if path == "/_matrix/client/v3/sync":
             return self.sync(user, q)
+        if path.startswith("/_matrix/client/v3/rooms/") and "/event/" in path:
+            room, eid = path.split("/rooms/", 1)[1].split("/event/", 1)
+            with cond:
+                found = [e[2] for e in events if e[1] == room and e[2]["event_id"] == eid]
+            if not found:
+                return self.reply(404, {"errcode": "M_NOT_FOUND", "error": "no such event"})
+            return self.reply(200, found[0])
         if path.startswith("/_matrix/client/v3/rooms/") and path.endswith("/messages"):
             return self.messages(path.split("/rooms/", 1)[1].rsplit("/messages", 1)[0], q)
         self.reply(404, {"errcode": "M_UNRECOGNIZED"})

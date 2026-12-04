@@ -37,8 +37,9 @@ its reports. Both can run together.
     questions. (The "waiting for your input" reminder is skipped when `stop` is on.)
   - `stop`: Claude finished a turn: its final message is posted to reports.
   - `listen`: after it finished, a background hook waits up to `MATRIX_LISTEN_TIMEOUT`
-    seconds for your message in `MATRIX_LISTEN_ROOMS` (reports and questions) and wakes
-    Claude with it, even when the session is idle. Typing a prompt in the terminal ends
+    seconds for your message in `MATRIX_LISTEN_ROOMS` (reports and questions), or for a
+    Matrix reply to one of its own messages in any room, and wakes Claude with it, even
+    when the session is idle (see [Several sessions](#several-sessions-and-replies)). Typing a prompt in the terminal ends
     the wait. Uses Claude Code's `asyncRewake` hooks; in `claude -p` runs the wait ends
     with the run.
   - `start`: a new session started: posted to notices.
@@ -131,7 +132,23 @@ otherwise takes your next message in the room. Without an answer within the wait
 exits 3; your later answer comes back through `matrix read` or, once Claude has finished,
 the `listen` hook. Messages handed out by `ask` or `listen` aren't repeated by `read`.
 
-## Settings
+## Several sessions and replies
+
+Every message the add-on posts is tagged (in an `org.industrial_math.agent_sandbox`
+field of the event) with the Claude Code session and the sandbox instance that posted it,
+and automatic messages name the session: `Claude Code (myproject, 1a2b3c4d) finished.`
+
+- **A Matrix reply** (Element: *Reply* on a message, or a reply in its thread) wakes only
+  the session that posted the message you replied to, in whichever room it is (except
+  notes), and that session gets the message you replied to along with your answer. Other
+  sessions and instances ignore it, also in `matrix read`. Use it to talk to one session
+  when several are running.
+- **A plain message** in a listen room goes to whoever is waiting: every instance that
+  listens there, and within one instance the first of its waiting sessions to see it
+  (sessions of one instance share the list of delivered messages).
+- A reply to a message without a tag (your own, or one from before this feature) counts
+  as a plain message.
+
 
 | Setting | Default | |
 |---|---|---|
@@ -144,10 +161,10 @@ the `listen` hook. Messages handed out by `ask` or `listen` aren't repeated by `
 | `MATRIX_ROOM_NOTES` | none | The notes room, see above |
 | `MATRIX_ROOM_<NAME>` | | More rooms, for `matrix send -r <name>` |
 | `MATRIX_EVENTS` | `notification stop listen` | Automatic events, see above (plus `start`) |
-| `MATRIX_LISTEN_ROOMS` | `reports questions` | Rooms whose messages wake Claude after it finished |
+| `MATRIX_LISTEN_ROOMS` | `reports questions` | Rooms whose messages wake Claude after it finished (replies to its own messages wake it from any room) |
 | `MATRIX_LISTEN_TIMEOUT` | `3600` | How long to wait for that, in seconds |
 | `MATRIX_ASK_WAIT` | `90` | Default wait of `matrix ask`, in seconds |
-| `MATRIX_TITLE` | `Claude Code` | Name in automatic messages (the project folder is appended) |
+| `MATRIX_TITLE` | `Claude Code` | Name in automatic messages (the project folder and session are appended) |
 
 ## Troubleshooting
 
