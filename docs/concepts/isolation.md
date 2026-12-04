@@ -22,8 +22,8 @@
   allow. Dev servers, Bonito and ocp_vscode have no authentication.
 - **The agent can read its own credentials.** Anything in its environment
   (`sandbox.env`, e.g. `ANTHROPIC_API_KEY`) is readable by the agent, and so are its own
-  logins (`~/.claude`, `~/.codex/auth.json`) and the tokens of the git-remote and notify
-  add-ons. The github-app add-on keeps its key in the gateway, but the agent can get (and
+  logins (`~/.claude`, `~/.codex/auth.json`) and the tokens of the git-remote, notify and
+  matrix add-ons. The github-app add-on keeps its key in the gateway, but the agent can get (and
   use) its one-hour tokens while it runs.
 - **Rootful Docker:** root inside a container is close to root on the host. Prefer
   rootless Docker or Podman, or Quadlet under a dedicated user.

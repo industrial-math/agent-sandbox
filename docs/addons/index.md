@@ -24,11 +24,12 @@ enable one of these.
 | [github-app](github-app.md) | GitHub as your organization's GitHub App: the private key stays in the gateway, which hands the agent 1-hour installation tokens for git and `gh`. Recommended for GitHub. | `--addon github-app` | `addons/github-app/compose.yaml` |
 | [git-remote](git-remote.md) | One GitHub / Forgejo / GitLab account with a personal access token: git push/pull over HTTPS and API calls | `--addon git-remote` | `addons/git-remote/compose.yaml` |
 
-## Notifications
+## Notifications and chat
 
 | Add-on | What | Quadlet | Compose |
 |---|---|---|---|
 | [notify](notify.md) | Push notifications (ntfy, Gotify, Discord, Slack, webhook) when Claude needs you, plus a `notify` command | `--addon notify` | `addons/notify/compose.yaml` |
+| [matrix](matrix.md) | Two-way chat in Matrix rooms, one per purpose (questions, finish reports, notices): Claude asks and reports there, and your replies reach it | `--addon matrix` | `addons/matrix/compose.yaml` |
 
 ## Compute
 

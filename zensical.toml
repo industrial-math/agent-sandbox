@@ -38,6 +38,7 @@ nav = [
     "addons/github-app.md",
     "addons/git-remote.md",
     "addons/notify.md",
+    "addons/matrix.md",
     "addons/gpu-local.md",
     "addons/gpu-remote.md",
     "addons/slurm.md",

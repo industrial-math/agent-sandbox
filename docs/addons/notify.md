@@ -47,5 +47,8 @@ NOTIFY_SERVICE=discord
 NOTIFY_URL=https://discord.com/api/webhooks/123/abc
 ```
 
+For two-way chat (answering Claude, rooms per purpose) use [matrix](matrix.md) instead;
+both can run together.
+
 Inside the sandbox: `notify "message"`, `notify -t "Title" -p high "message"`
 (priority `low`, `default`, `high`).

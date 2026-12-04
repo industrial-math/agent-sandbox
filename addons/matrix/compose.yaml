@@ -1,0 +1,14 @@
+# matrix add-on:
+#   docker compose -f compose.yaml -f ../../addons/matrix/compose.yaml up -d
+# Paths are relative to deploy/compose (the first compose file's folder).
+# matrix.env must be readable by uid 1000 inside the agent (your user with
+# compose.podman.yaml; otherwise chown 1000 or chmod 644 it).
+services:
+  gateway:
+    volumes:
+      # allowlists MATRIX_HOMESERVER_URL's host, lets MATRIX_PRIVATE_IP through
+      - ${MATRIX_ENV:-./matrix.env}:/etc/agent-sandbox/addons/matrix.env:ro
+  agent:
+    volumes:
+      - ../../addons/matrix:/opt/agent-sandbox/addons/matrix:ro
+      - ${MATRIX_ENV:-./matrix.env}:/run/agent-sandbox/addons/matrix.env:ro

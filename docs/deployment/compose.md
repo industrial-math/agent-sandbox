@@ -33,6 +33,7 @@ Files given with `-f` on the command line replace `COMPOSE_FILE` instead of addi
 | `../../addons/git-remote/compose.yaml` | Push/pull/API for one Git hosting account |
 | `../../addons/github-app/compose.yaml` | GitHub as a GitHub App |
 | `../../addons/notify/compose.yaml` | Push notifications |
+| `../../addons/matrix/compose.yaml` | Two-way chat in Matrix rooms |
 | `../../addons/texlive/compose.yaml` | LaTeX from the shared TeX Live volume |
 
 Example: Claude Code and Codex on rootless Podman, with GitHub access:

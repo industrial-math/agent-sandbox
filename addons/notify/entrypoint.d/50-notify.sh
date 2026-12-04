@@ -1,7 +1,8 @@
 # notify add-on, sourced by the entrypoint as root before it drops to `agent`.
 # Installs Claude Code hooks for NOTIFY_EVENTS in the managed settings
 # (/etc/claude-code/managed-settings.json: root-owned, loaded in every session, the
-# agent can't remove them). Never fails the container start.
+# agent can't remove them). Other add-ons' hooks (matrix) are kept. Never fails the
+# container start.
 notify_setup() {
     local f=/run/agent-sandbox/addons/notify.env content line val events="notification"
     local settings=/etc/claude-code/managed-settings.json tmp hooks='{}' ev name
@@ -27,11 +28,12 @@ notify_setup() {
     done
     install -d -m 0755 /etc/claude-code
     tmp=$(mktemp)
-    if [ -s "$settings" ]; then
-        jq --argjson h "$hooks" '.hooks = ((.hooks // {}) + $h)' "$settings" > "$tmp"
-    else
-        jq -n --argjson h "$hooks" '{hooks: $h}' > "$tmp"
-    fi
+    [ -s "$settings" ] || echo '{}' > "$settings"
+    # Drop notify's earlier hooks (a restarted container), keep other add-ons' (matrix)
+    jq --argjson h "$hooks" --arg c "$cmd" '
+        .hooks = ((.hooks // {}) | map_values(map(select(any(.hooks[]?; (.command // "") == $c) | not))))
+        | reduce ($h | to_entries[]) as $x (.; .hooks[$x.key] = ((.hooks[$x.key] // []) + $x.value))
+        | .hooks |= with_entries(select(.value | length > 0))' "$settings" > "$tmp"
     install -m 0644 "$tmp" "$settings"
     rm -f "$tmp"
     echo "notify: hooks for ${events:-no events}"

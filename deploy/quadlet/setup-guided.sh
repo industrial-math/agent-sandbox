@@ -282,6 +282,7 @@ g_step_addons() {
                 github-app)  items+=("$a" "GitHub access as a GitHub App" "$on") ;;
                 git-remote)  items+=("$a" "Push, pull and API for one Git hosting account" "$on") ;;
                 notify)      items+=("$a" "Push notifications when the agent needs you" "$on") ;;
+                matrix)      items+=("$a" "Two-way chat with the agent in Matrix rooms" "$on") ;;
                 slurm)       items+=("$a" "Jobs on an HPC cluster (Slurm, over SSH)" "$on") ;;
                 gpu-remote)  items+=("$a" "Tests on a remote GPU server (over SSH)" "$on") ;;
                 texlive)     items+=("$a" "LaTeX from a shared TeX Live (install: addons/texlive/texlive.sh)" "$on") ;;

@@ -80,7 +80,7 @@ Details: [Quick start with Compose](https://www.industrial-mathematics.org/agent
 | [Getting started](https://www.industrial-mathematics.org/agent-sandbox/getting-started/) | Choosing a deployment, an image and a coding agent |
 | [Concepts](https://www.industrial-mathematics.org/agent-sandbox/concepts/) | Images and layers, the gateway, add-ons, what's isolated |
 | [Deployment](https://www.industrial-mathematics.org/agent-sandbox/deployment/) | Quadlet, Compose, Tailscale exit node, updates |
-| [Add-ons](https://www.industrial-mathematics.org/agent-sandbox/addons/) | claude-code, codex, github-app, git-remote, notify, gpu-local, gpu-remote, slurm, texlive |
+| [Add-ons](https://www.industrial-mathematics.org/agent-sandbox/addons/) | claude-code, codex, github-app, git-remote, notify, matrix, gpu-local, gpu-remote, slurm, texlive |
 | [Reference](https://www.industrial-mathematics.org/agent-sandbox/reference/) | `setup.sh`, `build.sh`, env files, allowlists, paths and volumes |
 | [Troubleshooting](https://www.industrial-mathematics.org/agent-sandbox/guides/troubleshooting/) | Common errors and their fixes |
 

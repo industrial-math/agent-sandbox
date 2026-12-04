@@ -23,6 +23,7 @@ The gateway always loads `base`, plus the profiles in `GATEWAY_PROFILES`, `extra
 | [github-app](../addons/github-app.md) | `GITHUB_APP_HOST` (GitHub Enterprise; github.com is in `base`) |
 | [git-remote](../addons/git-remote.md) | `GIT_REMOTE_HOST`, the host of `GIT_REMOTE_API_URL` |
 | [notify](../addons/notify.md) | The host of `NOTIFY_URL` |
+| [matrix](../addons/matrix.md) | The host of `MATRIX_HOMESERVER_URL` |
 | [gpu-remote](../addons/gpu-remote.md) | `GPU_HOST` |
 | [slurm](../addons/slurm.md) | `SLURM_HOST` |
 

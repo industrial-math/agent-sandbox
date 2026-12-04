@@ -41,7 +41,7 @@ Stop the sandbox before removing one to reset it.
 | `/workspace` | Your project folder |
 | `/etc/agent-sandbox/AGENTS.md` | Environment notes (image layers + add-ons), root-owned |
 | `/etc/claude-code/CLAUDE.md` | The same notes as Claude Code's managed memory (claude-code) |
-| `/etc/claude-code/managed-settings.json` | Managed Claude Code settings, e.g. notify's hooks |
+| `/etc/claude-code/managed-settings.json` | Managed Claude Code settings, e.g. the hooks of notify and matrix |
 | `/etc/codex/config.toml` | Codex system config (codex) |
 | `/opt/agent-sandbox/addons/<addon>/` | Mounted add-on files |
 | `/opt/agent-sandbox/bin` | Add-on commands, on `PATH` |

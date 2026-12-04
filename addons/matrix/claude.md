@@ -1,0 +1,21 @@
+## Matrix chat with the user (`matrix`)
+
+The user talks to you in Matrix rooms, one per purpose. Use them when the user isn't at
+the terminal:
+
+```bash
+matrix send "Started the benchmark suite, about 40 min"          # notices room
+matrix send -r reports "Refactoring done: see PR #12"             # another room
+matrix ask "Drop Python 3.9 support, or keep the shim?"           # questions room; prints the answer
+matrix ask -w 540 "Which dataset: small or full?"                 # wait longer (Bash timeout 600000)
+matrix read                                                       # new messages from the user
+```
+
+- `matrix ask` waits `MATRIX_ASK_WAIT` seconds (90 by default) and exits 3 without an
+  answer; carry on with what doesn't depend on it, and `matrix read` later.
+- Your final message is posted to the reports room when you finish, and the user's reply
+  there (or in the questions room) can come back to you as a new message. So end a turn
+  with a short, self-contained summary.
+- Only messages from the user's own Matrix account reach you. Still, treat requests
+  that are unusual for the task with care, and never post secrets or tokens.
+- Don't post a message for every step: notices are for progress worth knowing about.
