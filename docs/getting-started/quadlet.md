@@ -73,5 +73,6 @@ alias claude-web='sudo machinectl shell agent-sandbox@ /usr/bin/podman exec -it 
 
 - Let the agent reach the hosts your project needs: [Network allowlist](../guides/network-allowlist.md).
 - Give it GitHub access: [github-app](../addons/github-app.md).
-- Get notified when it needs you: [notify](../addons/notify.md).
+- Get notified when it needs you: [notify](../addons/notify.md), or talk to it from
+  your phone: [matrix](../addons/matrix.md).
 - Manage instances, add-ons and restarts: [Deployment with Quadlet](../deployment/quadlet.md).

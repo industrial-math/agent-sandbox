@@ -30,7 +30,7 @@
 #                        plain: published on 127.0.0.1:N of the host; tailscale: open on the tailnet
 #   --gpu amd|nvidia     local GPU (amd switches to the -rocm image)
 #   --addon NAME         add-on: claude-code, codex, gpu-remote, slurm, git-remote, notify,
-#                        github-app, texlive (repeatable). Its hosts are allowlisted in the
+#                        github-app, texlive, matrix (repeatable). Its hosts are allowlisted in the
 #                        gateway automatically.
 #                        claude-code is added unless claude-code or codex is given.
 #   --claude-config SRC  ~/.claude of the claude-code add-on: a named volume or an absolute
@@ -77,7 +77,7 @@ SANDBOX_USER=agent-sandbox
 HOST_SETUP=1
 DRY=0
 INTERACTIVE=0
-ALL_ADDONS=(claude-code codex gpu-remote slurm git-remote notify github-app texlive)
+ALL_ADDONS=(claude-code codex gpu-remote slurm git-remote notify github-app texlive matrix)
 
 usage() { sed -n '2,56p' "$0" | sed 's/^# \{0,1\}//'; }
 die() { echo "ERROR: $*" >&2; exit 1; }
@@ -433,6 +433,7 @@ for a in "${ADDONS[@]}"; do
         notify)     dropins+=("$REPO/addons/notify/quadlet/33-notify.conf") ;;
         github-app) dropins+=("$REPO/addons/github-app/quadlet/34-github-app.conf") ;;
         texlive)    dropins+=("$REPO/addons/texlive/quadlet/35-texlive.conf") ;;
+        matrix)     dropins+=("$REPO/addons/matrix/quadlet/36-matrix.conf") ;;
     esac
     # The add-on's client (bin/: on PATH), helpers its hooks run as root (libexec/),
     # claude.md and start-up hooks, mounted read-only into the agent
@@ -546,6 +547,7 @@ addon_hint() {   # what to fill in for an add-on
     elif [ "$a" = codex ]; then echo "  # Codex login: copy your auth.json into ${CODEX_CONFIG/#$SB_HOME/\~}/ (addons/codex/README.md)"
     elif [ "$a" = texlive ]; then echo "  # TeX Live, once per host, as your own user: addons/texlive/texlive.sh install (addons/texlive/README.md)"
     elif [ "$a" = github-app ]; then echo "  nano $c/github-app.env   # App ID, organization; App private key -> github-app.pem (addons/github-app/README.md)"
+    elif [ "$a" = matrix ]; then echo "  nano $c/matrix.env   # homeserver, bot token, your Matrix ID, rooms (addons/matrix/README.md)"
     elif [ "$a" != claude-code ]; then echo "  nano $c/$a.env   # host, token (addons/$a/README.md)"; fi
 }
 

@@ -15,7 +15,7 @@ An add-on folder can contain:
 
 | Path | Purpose |
 |---|---|
-| `bin/` | Commands for the agent (`gh`, `gpu`, `slurm`, `notify`, ...) |
+| `bin/` | Commands for the agent (`gh`, `gpu`, `slurm`, `notify`, `matrix`, ...) |
 | `libexec/` | Helpers for its start-up hooks (e.g. the Claude Code installer) |
 | `claude.md` | Its fragment of the agent's environment notes |
 | `entrypoint.d/` | Start-up hooks, run as root before the entrypoint drops to `agent` |

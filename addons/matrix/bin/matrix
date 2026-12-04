@@ -1,0 +1,411 @@
+#!/bin/bash
+# matrix: talk to the user in Matrix rooms (matrix add-on).
+#
+#   matrix send [-r ROOM] [--notice] MESSAGE...   post a message ("-" reads stdin)
+#   matrix ask  [-r ROOM] [-w SECONDS] QUESTION... post a question, wait for the answer
+#   matrix read [-r ROOM] [-w SECONDS]            new messages from the user, all rooms
+#   matrix rooms                                  the configured rooms
+#   matrix --test                                 join the rooms, post a test message
+#   matrix --hook | --hook-listen                 Claude Code hooks (JSON on stdin)
+#
+# ROOM is a purpose (questions, reports, notices, or any MATRIX_ROOM_<NAME> in the
+# settings) or a room ID / alias. Defaults: send: notices, ask: questions. Only messages
+# from MATRIX_ALLOWED_USERS are read. Settings come from the mounted env file
+# (MATRIX_ENV_FILE, default /run/agent-sandbox/addons/matrix.env), parsed, not sourced.
+set -euo pipefail
+
+ENV_FILE=${MATRIX_ENV_FILE:-/run/agent-sandbox/addons/matrix.env}
+STATE=${MATRIX_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/agent-sandbox/matrix}
+usage() { sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; }
+die() { echo "matrix: $*" >&2; exit 1; }
+
+# ---------------------------------------------------------------------------
+# Settings
+# ---------------------------------------------------------------------------
+declare -A ROOM=()   # purpose (lower case) -> room ID or alias
+MATRIX_HOMESERVER_URL='' MATRIX_ACCESS_TOKEN='' MATRIX_ALLOWED_USERS='' MATRIX_EVENTS=''
+MATRIX_LISTEN_ROOMS='' MATRIX_LISTEN_TIMEOUT='' MATRIX_ASK_WAIT='' MATRIX_TITLE=''
+load_settings() {
+    local line key val
+    [ -r "$ENV_FILE" ] || die "no settings ($ENV_FILE not readable); is the add-on configured?"
+    while IFS= read -r line || [ -n "$line" ]; do
+        [[ "$line" =~ ^[[:space:]]*(export[[:space:]]+)?(MATRIX_[A-Z0-9_]+)=(.*)$ ]] || continue
+        key=${BASH_REMATCH[2]} val=${BASH_REMATCH[3]}
+        val=${val%%[[:space:]]#*}; val=${val%"${val##*[![:space:]]}"}
+        val=${val#[\"\']}; val=${val%[\"\']}
+        case "$key" in
+            MATRIX_ROOM_*) [ -z "$val" ] || { key=${key#MATRIX_ROOM_}; ROOM[${key,,}]=$val; } ;;
+            MATRIX_HOMESERVER_URL|MATRIX_ACCESS_TOKEN|MATRIX_ALLOWED_USERS|MATRIX_EVENTS|\
+            MATRIX_LISTEN_ROOMS|MATRIX_LISTEN_TIMEOUT|MATRIX_ASK_WAIT|MATRIX_TITLE)
+                printf -v "$key" '%s' "$val" ;;
+        esac
+    done < "$ENV_FILE"
+    HS=${MATRIX_HOMESERVER_URL%/}
+    [[ "$HS" =~ ^https?://[^/[:space:]]+ ]] \
+        || die "MATRIX_HOMESERVER_URL must be an http(s) URL (got '$MATRIX_HOMESERVER_URL')"
+    [ -n "$MATRIX_ACCESS_TOKEN" ] || die "MATRIX_ACCESS_TOKEN is empty"
+    [ ${#ROOM[@]} -gt 0 ] || die "no rooms: set MATRIX_ROOM_DEFAULT or MATRIX_ROOM_<PURPOSE>"
+    ALLOWED=$(tr ', ' '\n\n' <<< "$MATRIX_ALLOWED_USERS" | grep -E '^@[^:]+:.+' | jq -R . | jq -sc . || true)
+    [[ "${MATRIX_LISTEN_TIMEOUT:-3600}" =~ ^[0-9]+$ ]] || die "MATRIX_LISTEN_TIMEOUT must be seconds"
+    [[ "${MATRIX_ASK_WAIT:-90}" =~ ^[0-9]+$ ]] || die "MATRIX_ASK_WAIT must be seconds"
+    mkdir -p "$STATE"
+}
+need_allowed() {
+    [ "$ALLOWED" != "[]" ] || die "MATRIX_ALLOWED_USERS is empty: whose messages should be read? (@you:server)"
+}
+
+# ---------------------------------------------------------------------------
+# Client-server API
+# ---------------------------------------------------------------------------
+uri() { jq -rn --arg s "$1" '$s|@uri'; }
+# api METHOD PATH [JSON] [MAX_TIME]: prints the response body. The token goes to curl
+# through a file descriptor, not the command line (ps).
+api() {
+    local args=(-sS --max-time "${4:-20}" -X "$1" -w '\n%{http_code}') out code
+    [ -z "${3:-}" ] || args+=(-H 'Content-Type: application/json' --data-binary "$3")
+    out=$(curl "${args[@]}" -H @<(printf 'Authorization: Bearer %s\n' "$MATRIX_ACCESS_TOKEN") \
+        "$HS/_matrix/client/v3$2") || return 1
+    code=${out##*$'\n'} out=${out%$'\n'*}
+    printf '%s' "$out"
+    [[ "$code" == 2* ]]
+}
+api_error() { jq -r '"\(.errcode // "error"): \(.error // "no details")"' <<< "$1" 2>/dev/null || printf '%s' "$1"; }
+
+# room_id ROOM: purpose, !id or #alias -> room ID (aliases cached)
+room_id() {
+    local r=$1 key out id
+    case "$r" in
+        '!'*|'#'*) ;;
+        *) key=${r,,}
+           if [ -n "${ROOM[$key]:-}" ]; then r=${ROOM[$key]}
+           elif [ -n "${ROOM[default]:-}" ] && [[ "$key" =~ ^(questions|reports|notices)$ ]]; then r=${ROOM[default]}
+           else die "no room '$1' (set MATRIX_ROOM_${key^^} or MATRIX_ROOM_DEFAULT)"; fi ;;
+    esac
+    [[ "$r" == '!'* ]] && { printf '%s' "$r"; return; }
+    [[ "$r" == '#'*:* ]] || die "'$r' is not a room ID (!id:server) or alias (#name:server)"
+    key=$STATE/alias-$(printf '%s' "$r" | md5sum | cut -c1-16)
+    if [ -s "$key" ]; then cat "$key"; return; fi
+    out=$(api GET "/directory/room/$(uri "$r")") || die "can't resolve $r: $(api_error "$out")"
+    id=$(jq -r '.room_id // empty' <<< "$out")
+    [ -n "$id" ] || die "can't resolve $r"
+    printf '%s' "$id" > "$key"
+    printf '%s' "$id"
+}
+# purpose_of ROOM_ID: the configured purpose names of a room, for labels
+purpose_of() {
+    local p names=()
+    for p in "${!ROOM[@]}"; do [ "$(room_id "$p" 2>/dev/null)" = "$1" ] && names+=("$p"); done
+    [ ${#names[@]} -gt 0 ] && (IFS=/; echo "${names[*]}") || echo "$1"
+}
+join_room() {   # join_room ID_OR_ALIAS: accepts an invite too
+    local out
+    out=$(api POST "/join/$(uri "$1")" '{}') || die "can't join $1: $(api_error "$out")"
+}
+
+# send_msg ROOM_ID TEXT [msgtype]: prints the event ID. Joins once if not in the room.
+send_msg() {
+    local id=$1 text=$2 type=${3:-m.text} body out txn
+    # Events are limited to 64 KiB
+    [ ${#text} -le 30000 ] || text="${text:0:30000}"$'\n[... cut]'
+    body=$(jq -nc --arg t "$type" --arg b "$text" '{msgtype:$t, body:$b}')
+    txn="as$(date +%s%N)$$$RANDOM"
+    if ! out=$(api PUT "/rooms/$(uri "$id")/send/m.room.message/$txn" "$body"); then
+        [ "$(jq -r '.errcode // empty' <<< "$out" 2>/dev/null)" = M_FORBIDDEN ] \
+            || die "can't send to $id: $(api_error "$out")"
+        join_room "$id"
+        out=$(api PUT "/rooms/$(uri "$id")/send/m.room.message/${txn}j" "$body") \
+            || die "can't send to $id: $(api_error "$out")"
+    fi
+    jq -r '.event_id' <<< "$out"
+}
+
+# sync ROOM_IDS_JSON SINCE TIMEOUT_S [LIMIT]: one /sync call for these rooms, messages only
+sync_rooms() {
+    local filter q
+    filter=$(jq -nc --argjson r "$1" --argjson l "${4:-50}" '{
+        presence: {types: []}, account_data: {types: []},
+        room: {rooms: $r, timeline: {limit: $l, types: ["m.room.message"]},
+               state: {types: []}, ephemeral: {types: []}, account_data: {types: []}}}')
+    q="filter=$(uri "$filter")&timeout=$(( $3 * 1000 ))"
+    [ -z "$2" ] || q+="&since=$(uri "$2")"
+    api GET "/sync?$q" "" $(( $3 + 30 ))
+}
+# messages SYNC_JSON: the allowed users' messages, one JSON object per line
+messages() {
+    jq -c --argjson allowed "$ALLOWED" '
+        (.rooms.join // {}) | to_entries[] | .key as $room
+        | .value.timeline.events[]?
+        | select(.type == "m.room.message" and (.sender as $s | $allowed | index($s)))
+        | (.content["m.new_content"] // .content) as $c
+        | {room: $room, id: .event_id, sender: .sender, ts: .origin_server_ts,
+           reply_to: (.content["m.relates_to"]["m.in_reply_to"].event_id
+                      // (if .content["m.relates_to"].rel_type == "m.thread"
+                          then .content["m.relates_to"].event_id else null end)),
+           edited: (.content["m.new_content"] != null),
+           body: (($c.body // "") | if startswith("> ") then (split("\n\n") | .[1:] | join("\n\n")) else . end)}' \
+        <<< "$1"
+}
+# Messages handed out by ask or the listener, so that read doesn't repeat them
+SEEN=seen
+seen() { grep -qxF "$1" "$STATE/$SEEN" 2>/dev/null; }
+mark_seen() {
+    printf '%s\n' "$@" >> "$STATE/$SEEN"
+    if [ "$(wc -l < "$STATE/$SEEN")" -gt 500 ]; then
+        tail -n 200 "$STATE/$SEEN" > "$STATE/$SEEN.tmp" && mv "$STATE/$SEEN.tmp" "$STATE/$SEEN"
+    fi
+}
+fresh_token() {   # fresh_token ROOM_IDS_JSON: a sync token for "from now on"
+    local out
+    out=$(sync_rooms "$1" "" 0 0) || die "sync failed: $(api_error "$out")"
+    jq -r '.next_batch' <<< "$out"
+}
+fmt() {   # fmt MESSAGE_JSON: a message for the agent to read
+    local m=$1 room who when
+    room=$(purpose_of "$(jq -r .room <<< "$m")")
+    who=$(jq -r .sender <<< "$m")
+    when=$(date -d "@$(( $(jq -r .ts <<< "$m") / 1000 ))" '+%Y-%m-%d %H:%M' 2>/dev/null || echo "")
+    printf '[%s] %s%s%s:\n%s\n\n' "$room" "$who" "${when:+ at $when}" \
+        "$(jq -r 'if .edited then " (edit)" else "" end' <<< "$m")" "$(jq -r .body <<< "$m")"
+}
+all_rooms_json() {
+    local p id ids=()
+    for p in "${!ROOM[@]}"; do id=$(room_id "$p") || exit 1; ids+=("$id"); done
+    printf '%s\n' "${ids[@]}" | sort -u | jq -R . | jq -sc .
+}
+text_arg() {   # the message: arguments, or stdin for "-"
+    if [ "$*" = "-" ]; then cat; else printf '%s' "$*"; fi
+}
+
+# ---------------------------------------------------------------------------
+# Commands
+# ---------------------------------------------------------------------------
+cmd_send() {
+    local room=notices type=m.text text id
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            -r|--room) room=${2:?-r needs a room}; shift 2 ;;
+            --notice)  type=m.notice; shift ;;
+            --)        shift; break ;;
+            -)         break ;;
+            -*)        usage >&2; exit 2 ;;
+            *)         break ;;
+        esac
+    done
+    [ $# -gt 0 ] || { usage >&2; exit 2; }
+    text=$(text_arg "$@")
+    [ -n "$text" ] || die "empty message"
+    id=$(room_id "$room")
+    send_msg "$id" "$text" "$type" > /dev/null
+}
+
+# wait_reply ROOMS_JSON SINCE SECONDS [EVENT_ID]: the first message of an allowed user
+# (a reply to EVENT_ID first), as JSON; 1 after SECONDS without one. Exits when $STOP_FILE
+# no longer holds $STOP_TOKEN (the listener was replaced or cancelled).
+wait_reply() {
+    local rooms=$1 since=$2 end=$(( $(date +%s) + $3 )) ev=${4:-} out msgs pick left
+    while :; do
+        left=$(( end - $(date +%s) ))
+        [ "$left" -gt 0 ] || return 1
+        if [ -n "${STOP_FILE:-}" ] && [ "$(cat "$STOP_FILE" 2>/dev/null)" != "$STOP_TOKEN" ]; then return 2; fi
+        if ! out=$(sync_rooms "$rooms" "$since" $(( left < 30 ? left : 30 ))); then
+            sleep 5; continue   # a network hiccup must not end a long wait
+        fi
+        since=$(jq -r '.next_batch // empty' <<< "$out")
+        [ -n "$since" ] || { sleep 5; since=$2; continue; }
+        msgs=$(messages "$out")
+        [ -n "$msgs" ] || continue
+        pick=""
+        [ -n "$ev" ] && pick=$(jq -c --arg e "$ev" 'select(.reply_to == $e)' <<< "$msgs" | head -n 1)
+        # otherwise the first message that isn't a reply to something else
+        [ -n "$pick" ] || pick=$(jq -c 'select(.reply_to == null)' <<< "$msgs" | head -n 1)
+        [ -n "$pick" ] || continue
+        if [ -n "${STOP_FILE:-}" ] && [ "$(cat "$STOP_FILE" 2>/dev/null)" != "$STOP_TOKEN" ]; then return 2; fi
+        printf '%s\n' "$pick"
+        return 0
+    done
+}
+
+cmd_ask() {
+    local room=questions wait=${MATRIX_ASK_WAIT:-90} text id since ev reply
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            -r|--room) room=${2:?-r needs a room}; shift 2 ;;
+            -w|--wait) wait=${2:?-w needs seconds}; shift 2 ;;
+            --)        shift; break ;;
+            -)         break ;;
+            -*)        usage >&2; exit 2 ;;
+            *)         break ;;
+        esac
+    done
+    [[ "$wait" =~ ^[0-9]+$ ]] || die "-w needs seconds"
+    [ $# -gt 0 ] || { usage >&2; exit 2; }
+    need_allowed
+    text=$(text_arg "$@")
+    [ -n "$text" ] || die "empty question"
+    id=$(room_id "$room")
+    since=$(fresh_token "[\"$id\"]")
+    ev=$(send_msg "$id" "$text")
+    if reply=$(wait_reply "[\"$id\"]" "$since" "$wait" "$ev"); then
+        mark_seen "$(jq -r .id <<< "$reply")"
+        jq -r .body <<< "$reply"
+        return 0
+    fi
+    echo "matrix: no answer within ${wait}s. The question stays posted: check later with" \
+         "'matrix read', or carry on; an answer after you finish is passed to you." >&2
+    exit 3
+}
+
+cmd_read() {
+    local wait=0 room="" rooms since out msgs m n=0 end left cursor
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            -r|--room) room=${2:?-r needs a room}; shift 2 ;;
+            -w|--wait) wait=${2:?-w needs seconds}; shift 2 ;;
+            *)         usage >&2; exit 2 ;;
+        esac
+    done
+    [[ "$wait" =~ ^[0-9]+$ ]] || die "-w needs seconds"
+    need_allowed
+    if [ -n "$room" ]; then room=$(room_id "$room"); rooms="[\"$room\"]"; else rooms=$(all_rooms_json); fi
+    cursor=$STATE/cursor-$(printf '%s' "$rooms" | md5sum | cut -c1-16)
+    since=$(cat "$cursor" 2>/dev/null || true)
+    end=$(( $(date +%s) + wait ))
+    while :; do
+        left=$(( end - $(date +%s) )); [ "$left" -gt 0 ] || left=0
+        # First read of these rooms: the last few messages
+        out=$(sync_rooms "$rooms" "$since" $(( left < 30 ? left : 30 )) "$([ -z "$since" ] && echo 10)") \
+            || die "sync failed: $(api_error "$out")"
+        since=$(jq -r '.next_batch' <<< "$out")
+        printf '%s' "$since" > "$cursor"
+        msgs=$(messages "$out")
+        while IFS= read -r m; do
+            [ -n "$m" ] || continue
+            seen "$(jq -r .id <<< "$m")" && continue
+            fmt "$m"; n=$((n + 1))
+        done <<< "$msgs"
+        [ "$n" -eq 0 ] && [ "$left" -gt 0 ] || break
+    done
+    [ "$n" -gt 0 ] || echo "(no new messages)"
+}
+
+cmd_rooms() {
+    local p id
+    for p in $(printf '%s\n' "${!ROOM[@]}" | sort); do
+        id=$( (room_id "$p") 2>/dev/null || echo "?")
+        printf '%-12s %s%s\n' "$p" "${ROOM[$p]}" "$([ "$id" != "${ROOM[$p]}" ] && echo " ($id)")"
+    done
+    for p in questions reports notices; do
+        [ -n "${ROOM[$p]:-}" ] || [ -z "${ROOM[default]:-}" ] || printf '%-12s -> default\n' "$p"
+    done
+}
+
+cmd_test() {
+    local p id ids=() rc=0
+    for p in $(printf '%s\n' "${!ROOM[@]}" | sort); do
+        if ! id=$(room_id "$p"); then rc=1; continue; fi
+        case " ${ids[*]} " in *" $id "*) continue ;; esac
+        ids+=("$id")
+        if ! (join_room "$id"); then rc=1; continue; fi
+        if api GET "/rooms/$(uri "$id")/state/m.room.encryption/" > /dev/null 2>&1; then
+            echo "matrix: WARNING: $p ($id) is end-to-end encrypted; this add-on can't read or" \
+                 "post there. Use an unencrypted room." >&2
+            rc=1; continue
+        fi
+        if (send_msg "$id" "Test message from the matrix add-on (room: $(purpose_of "$id"))" m.notice > /dev/null); then
+            echo "ok  $p ($id)"
+        else rc=1; fi
+    done
+    [ "$ALLOWED" != "[]" ] || { echo "matrix: WARNING: MATRIX_ALLOWED_USERS is empty; nothing will be read." >&2; rc=1; }
+    return $rc
+}
+
+# ---------------------------------------------------------------------------
+# Claude Code hooks (installed by entrypoint.d/50-matrix.sh)
+# ---------------------------------------------------------------------------
+has_event() { case " ${MATRIX_EVENTS//,/ } " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
+project_of() { local c; c=$(jq -r '.cwd // empty' <<< "$1" 2>/dev/null || true); [ -z "$c" ] || basename "$c"; }
+listener_file() {
+    local s; s=$(jq -r '.session_id // "session"' <<< "$1" 2>/dev/null || echo session)
+    printf '%s/listener-%s' "$STATE" "${s//[^A-Za-z0-9_-]/_}"
+}
+
+hook() {
+    # A hook must never get in Claude's way: any failure ends quietly.
+    trap 'exit 0' EXIT
+    exec 2>/dev/null
+    load_settings
+    local input event project title msg type
+    input=$(cat)
+    event=$(jq -r '.hook_event_name // empty' <<< "$input")
+    project=$(project_of "$input")
+    title="${MATRIX_TITLE:-Claude Code}${project:+ ($project)}"
+    case "$event" in
+        Notification)
+            type=$(jq -r '.notification_type // empty' <<< "$input")
+            # With finish reports, "waiting for your input" says nothing new
+            [ "$type" = idle_prompt ] && has_event stop && exit 0
+            msg=$(jq -r '.message // "Claude needs your attention"' <<< "$input")
+            send_msg "$(room_id questions)" "$title: $msg" > /dev/null ;;
+        Stop)
+            msg=$(jq -r '.last_assistant_message // empty' <<< "$input")
+            [ ${#msg} -le 4000 ] || msg="${msg:0:4000}"$'\n[...]'
+            send_msg "$(room_id reports)" "$title finished.${msg:+$'\n\n'$msg}" > /dev/null ;;
+        SessionStart)
+            [ "$(jq -r '.source // empty' <<< "$input")" = startup ] || exit 0
+            send_msg "$(room_id notices)" "$title: session started" m.notice > /dev/null ;;
+        UserPromptSubmit)
+            # The user is back at the terminal: stop waiting for a Matrix reply
+            rm -f "$(listener_file "$input")" ;;
+    esac
+}
+
+# Stop, in the background (asyncRewake): waits for the user's reply in the listen rooms
+# and wakes Claude with it (exit 2, the message on stderr). A newer listener of the same
+# session or a prompt typed in the terminal ends it quietly.
+hook_listen() {
+    trap 'exit 0' EXIT
+    exec 3>&2 2>/dev/null
+    load_settings
+    [ "$ALLOWED" != "[]" ] || exit 0
+    local input p ids=() rooms since reply room who body
+    input=$(cat)
+    STOP_FILE=$(listener_file "$input") STOP_TOKEN="$$-$RANDOM"
+    printf '%s' "$STOP_TOKEN" > "$STOP_FILE"
+    # Ending without a reply: take the marker away unless a newer listener owns it
+    trap '[ "$(cat "$STOP_FILE" 2>/dev/null)" = "$STOP_TOKEN" ] && rm -f "$STOP_FILE"; exit 0' EXIT
+    for p in ${MATRIX_LISTEN_ROOMS:-reports questions}; do
+        p=${p//,/}; [ -n "$p" ] || continue
+        ids+=("$( (room_id "$p") || true)")
+    done
+    rooms=$(printf '%s\n' "${ids[@]}" | grep . | sort -u | jq -R . | jq -sc .)
+    [ "$rooms" != "[]" ] || exit 0
+    since=$(fresh_token "$rooms") || exit 0
+    reply=$(wait_reply "$rooms" "$since" "${MATRIX_LISTEN_TIMEOUT:-3600}") || exit 0
+    [ "$(cat "$STOP_FILE" 2>/dev/null)" = "$STOP_TOKEN" ] || exit 0
+    rm -f "$STOP_FILE"
+    mark_seen "$(jq -r .id <<< "$reply")"
+    room=$(purpose_of "$(jq -r .room <<< "$reply")")
+    who=$(jq -r .sender <<< "$reply")
+    body=$(jq -r .body <<< "$reply")
+    trap - EXIT
+    exec 2>&3
+    printf 'The user (%s) wrote to you in the Matrix room "%s":\n\n%s\n\n' "$who" "$room" "$body" >&2
+    if has_event stop; then
+        echo "Carry on accordingly. They read your answer in Matrix: your final message is posted to the reports room when you finish." >&2
+    else
+        echo "Carry on accordingly. They read your answer in Matrix: reply with 'matrix send -r $room ...'." >&2
+    fi
+    exit 2
+}
+
+case "${1:-}" in
+    send)          shift; load_settings; cmd_send "$@" ;;
+    ask)           shift; load_settings; cmd_ask "$@" ;;
+    read)          shift; load_settings; cmd_read "$@" ;;
+    rooms)         shift; load_settings; cmd_rooms ;;
+    --test)        load_settings; cmd_test ;;
+    --hook)        hook ;;
+    --hook-listen) hook_listen ;;
+    -h|--help|"")  usage ;;
+    *)             usage >&2; exit 2 ;;
+esac

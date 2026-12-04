@@ -1,0 +1,140 @@
+# matrix
+
+*Two-way chat with the agent in Matrix rooms.*
+
+Gives Claude a `matrix` command to post in Matrix rooms and read your answers, with one
+room per purpose, and keeps the conversation going from your phone: when Claude finishes,
+its final message goes to the reports room, and your reply there wakes it up again.
+
+| Room | What goes there |
+|---|---|
+| questions | `matrix ask` (Claude waits for your answer), permission prompts |
+| reports | Claude's final message whenever it finishes a turn |
+| notices | Progress and status (`matrix send`), session start |
+| your own | Any `MATRIX_ROOM_<NAME>`, used with `matrix send -r <name>` |
+
+Rooms you don't set use `MATRIX_ROOM_DEFAULT`, so one room is enough to start with.
+
+Compared with [notify](notify.md): notify pushes one-way notifications to ntfy, Gotify,
+Discord or Slack. matrix is a chat: Claude can ask and get answers, and you can reply to
+its reports. Both can run together.
+
+## How it works
+
+- `matrix.env` holds the homeserver, the bot's access token, your Matrix ID and the
+  rooms. It is mounted read-only and read by `matrix` when it runs. The gateway reads the
+  same file and allowlists the host of `MATRIX_HOMESERVER_URL`; for a server on your LAN
+  or tailnet, set `MATRIX_PRIVATE_IP`.
+- Claude posts as a **bot account** that you invite to the rooms. It only reads
+  messages from the IDs in `MATRIX_ALLOWED_USERS`; everyone else in a room is ignored.
+- `MATRIX_EVENTS` picks what happens automatically. At start the entrypoint installs
+  Claude Code hooks for them in `/etc/claude-code/managed-settings.json` (root-owned,
+  loaded in every session; other add-ons' hooks are kept):
+  - `notification`: Claude waits for a permission or asks you something: posted to
+    questions. (The "waiting for your input" reminder is skipped when `stop` is on.)
+  - `stop`: Claude finished a turn: its final message is posted to reports.
+  - `listen`: after it finished, a background hook waits up to `MATRIX_LISTEN_TIMEOUT`
+    seconds for your message in `MATRIX_LISTEN_ROOMS` (reports and questions) and wakes
+    Claude with it, even when the session is idle. Typing a prompt in the terminal ends
+    the wait. Uses Claude Code's `asyncRewake` hooks; in `claude -p` runs the wait ends
+    with the run.
+  - `start`: a new session started: posted to notices.
+
+  The default is `notification stop listen`.
+- Rooms must be **unencrypted**: `matrix` talks to the plain client-server API with
+  `curl` and can't do end-to-end encryption. Use private, invite-only rooms, ideally on
+  your own homeserver. `matrix --test` warns about an encrypted room.
+
+The agent can read the token, and could do anything the bot account can. Use a dedicated
+account that is only in these rooms, never your own.
+
+## Setup
+
+1. **Bot account.** Register an account for the agent on your homeserver (e.g.
+   `@claude-bot:example.org`) and get an access token for it, on the host:
+
+    ```bash
+    curl -sS -X POST https://matrix.example.org/_matrix/client/v3/login \
+      -H 'Content-Type: application/json' \
+      -d '{"type":"m.login.password","identifier":{"type":"m.id.user","user":"claude-bot"},
+           "password":"...","initial_device_display_name":"agent-sandbox"}' | jq -r .access_token
+    ```
+
+    (or log in with Element and copy it from *Settings > Help & About > Access token*,
+    then don't log that session out). `MATRIX_HOMESERVER_URL` is the client API URL,
+    which can differ from the server name: for matrix.org it is
+    `https://matrix-client.matrix.org`.
+2. **Rooms.** Create the rooms with your own account (one, or one per purpose), turn
+   encryption off when creating them, and invite the bot. Note their IDs (*Room
+   settings > Advanced*) or aliases.
+3. **Install.** Quadlet: `setup.sh … --addon matrix` (existing instance:
+   `setup.sh add-addon <name> matrix`), fill in `~/.config/agent-sandbox/<name>/matrix.env`,
+   restart (`systemctl --user restart <name>-gateway`).
+
+    Compose: copy `matrix.env.example` to `deploy/compose/matrix.env`, fill it in and add
+    `-f ../../addons/matrix/compose.yaml`. The file must be readable by uid 1000 in the
+    agent.
+
+    Units you maintain yourself: see [Installing by hand](../concepts/addons.md#installing-by-hand).
+4. **Test** from inside, which also joins the rooms (accepting the invites):
+   `podman exec -u agent <name> matrix --test`.
+
+## Example
+
+```bash
+MATRIX_HOMESERVER_URL=https://matrix.example.org
+MATRIX_ACCESS_TOKEN=syt_...
+MATRIX_ALLOWED_USERS=@pascal:example.org
+MATRIX_PRIVATE_IP=100.101.102.103          # homeserver on the tailnet
+MATRIX_ROOM_DEFAULT=#agent:example.org
+MATRIX_ROOM_QUESTIONS=#agent-questions:example.org
+MATRIX_ROOM_REPORTS=#agent-reports:example.org
+MATRIX_EVENTS=notification stop listen
+```
+
+Inside the sandbox:
+
+```bash
+matrix send "Benchmarks started, about 40 min"         # notices
+matrix send -r reports - < summary.md                  # another room, text from stdin
+matrix send --notice "heartbeat"                       # m.notice: most clients don't ping
+matrix ask "Keep the Python 3.9 shim?"                 # questions; prints your answer
+matrix ask -w 540 "Small or full dataset?"             # wait longer than MATRIX_ASK_WAIT
+matrix read                                            # your new messages, all rooms
+matrix read -r questions -w 300                        # wait for one in a room
+matrix rooms                                           # the configured rooms
+```
+
+`matrix ask` prefers a message that replies to the question (Matrix's *Reply*), and
+otherwise takes your next message in the room. Without an answer within the wait it
+exits 3; your later answer comes back through `matrix read` or, once Claude has finished,
+the `listen` hook. Messages handed out by `ask` or `listen` aren't repeated by `read`.
+
+## Settings
+
+| Setting | Default | |
+|---|---|---|
+| `MATRIX_HOMESERVER_URL` | | Client-server API base URL; its host is allowlisted |
+| `MATRIX_ACCESS_TOKEN` | | The bot account's access token |
+| `MATRIX_ALLOWED_USERS` | | Matrix IDs whose messages are read, space or comma separated |
+| `MATRIX_PRIVATE_IP` | | Homeserver address on your LAN/tailnet |
+| `MATRIX_ROOM_DEFAULT` | | Room for every purpose not set below |
+| `MATRIX_ROOM_QUESTIONS`, `_REPORTS`, `_NOTICES` | default room | Rooms by purpose: `!id:server` or `#alias:server` |
+| `MATRIX_ROOM_<NAME>` | | More rooms, for `matrix send -r <name>` |
+| `MATRIX_EVENTS` | `notification stop listen` | Automatic events, see above (plus `start`) |
+| `MATRIX_LISTEN_ROOMS` | `reports questions` | Rooms whose messages wake Claude after it finished |
+| `MATRIX_LISTEN_TIMEOUT` | `3600` | How long to wait for that, in seconds |
+| `MATRIX_ASK_WAIT` | `90` | Default wait of `matrix ask`, in seconds |
+| `MATRIX_TITLE` | `Claude Code` | Name in automatic messages (the project folder is appended) |
+
+## Troubleshooting
+
+- `matrix --test` says `M_FORBIDDEN`: the bot isn't invited to the room, or the room
+  only lets invited users join.
+- `M_UNKNOWN_TOKEN`: the token was revoked, e.g. by logging out the session it came from.
+- Nothing arrives at all: check the gateway log for `Add-on matrix: allowing …`, and
+  that `MATRIX_HOMESERVER_URL` is the client API URL (see Setup).
+- Your messages don't reach Claude: is your exact ID (`@you:server`) in
+  `MATRIX_ALLOWED_USERS`, and is the room unencrypted?
+- Changed `MATRIX_EVENTS` or `MATRIX_LISTEN_TIMEOUT`: restart the container; the hooks
+  are installed at start.
