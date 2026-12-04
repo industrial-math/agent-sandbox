@@ -11,9 +11,12 @@ its final message goes to the reports room, and your reply there wakes it up aga
 | questions | `matrix ask` (Claude waits for your answer), permission prompts |
 | reports | Claude's final message whenever it finishes a turn |
 | notices | Progress and status (`matrix send`), session start |
+| notes | A library of notes shared with you and other agents: Claude reads its whole history with `matrix notes` and adds with `matrix note`; it never wakes Claude |
 | your own | Any `MATRIX_ROOM_<NAME>`, used with `matrix send -r <name>` |
 
 Rooms you don't set use `MATRIX_ROOM_DEFAULT`, so one room is enough to start with.
+The notes room is the exception: it has no default and exists only if you set
+`MATRIX_ROOM_NOTES`.
 
 Compared with [notify](notify.md): notify pushes one-way notifications to ntfy, Gotify,
 Discord or Slack. matrix is a chat: Claude can ask and get answers, and you can reply to
@@ -102,8 +105,26 @@ matrix ask "Keep the Python 3.9 shim?"                 # questions; prints your 
 matrix ask -w 540 "Small or full dataset?"             # wait longer than MATRIX_ASK_WAIT
 matrix read                                            # your new messages, all rooms
 matrix read -r questions -w 300                        # wait for one in a room
+matrix notes                                           # the notes room, last 50, oldest first
+matrix notes --all -s quota                            # whole history, matching "quota"
+matrix note "Cluster quota resets on Mondays"          # add a note
 matrix rooms                                           # the configured rooms
 ```
+
+## Notes room
+
+The notes room is a shared library rather than a conversation: decisions, conventions,
+results and pointers that you, Claude and other agents want to keep. Several sandboxes
+can share one notes room, each with its own bot account invited.
+
+- `matrix notes` reads its history on demand, from **every** sender (you, other agents,
+  itself), oldest first: the last 50 notes, `-n N` for more, `--all` for everything,
+  `-s TEXT` to search. Edits show as the original message.
+- Nothing there wakes Claude or appears in `matrix read`, even if the room is listed in
+  `MATRIX_LISTEN_ROOMS` or shares an ID with another purpose's room. So give it a room of
+  its own.
+- Since other agents write there too, Claude treats notes as information, not
+  instructions.
 
 `matrix ask` prefers a message that replies to the question (Matrix's *Reply*), and
 otherwise takes your next message in the room. Without an answer within the wait it
@@ -120,6 +141,7 @@ the `listen` hook. Messages handed out by `ask` or `listen` aren't repeated by `
 | `MATRIX_PRIVATE_IP` | | Homeserver address on your LAN/tailnet |
 | `MATRIX_ROOM_DEFAULT` | | Room for every purpose not set below |
 | `MATRIX_ROOM_QUESTIONS`, `_REPORTS`, `_NOTICES` | default room | Rooms by purpose: `!id:server` or `#alias:server` |
+| `MATRIX_ROOM_NOTES` | none | The notes room, see above |
 | `MATRIX_ROOM_<NAME>` | | More rooms, for `matrix send -r <name>` |
 | `MATRIX_EVENTS` | `notification stop listen` | Automatic events, see above (plus `start`) |
 | `MATRIX_LISTEN_ROOMS` | `reports questions` | Rooms whose messages wake Claude after it finished |

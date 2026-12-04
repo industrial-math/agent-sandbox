@@ -5,14 +5,16 @@ Like Synapse, it caches /sync answers for identical requests (user, since, timeo
 filter) for two minutes, so a client that takes an initial sync's next_batch as "now"
 gets an old token and sees old messages again.
 
-    tests/matrix-mock.py PORT     tokens: "bot" (the agent), "user" (@user:test)
-    POST /test/post {"room", "body", ["reply_to"]}   a message from @user:test
+    tests/matrix-mock.py PORT     tokens: "bot" (the agent), "user" (@user:test),
+                                  "agent2" (another agent)
+    POST /test/post {"room", "body", ["reply_to"], ["as"]}   a message from @user:test
+                                                             (or "as": "agent2")
     GET  /test/sent                                  what the bot posted
 """
 import json, sys, threading, time, urllib.parse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-USERS = {"bot": "@bot:test", "user": "@user:test"}
+USERS = {"bot": "@bot:test", "user": "@user:test", "agent2": "@agent2:test"}
 cond = threading.Condition()
 events = []          # (stream position, room, event)
 joined = set()
@@ -69,6 +71,8 @@ class H(BaseHTTPRequestHandler):
             return self.reply(404, {"errcode": "M_NOT_FOUND", "error": "not encrypted"})
         if path == "/_matrix/client/v3/sync":
             return self.sync(user, q)
+        if path.startswith("/_matrix/client/v3/rooms/") and path.endswith("/messages"):
+            return self.messages(path.split("/rooms/", 1)[1].rsplit("/messages", 1)[0], q)
         self.reply(404, {"errcode": "M_UNRECOGNIZED"})
 
     def sync(self, user, q):
@@ -104,6 +108,19 @@ class H(BaseHTTPRequestHandler):
             cache[key] = (time.time(), resp)
         self.reply(200, resp)
 
+    def messages(self, room, q):
+        # Backwards only, as the add-on uses it; tokens are stream positions "t<N>"
+        limit = int(q.get("limit", ["10"])[0])
+        frm = q.get("from", [None])[0]
+        with cond:
+            pos = int(frm.lstrip("t")) if frm else len(events) + 1
+            evs = [e for e in events if e[1] == room and e[0] < pos]
+        chunk = list(reversed(evs))[:limit]
+        resp = {"chunk": [e[2] for e in chunk], "start": "t%d" % pos}
+        if chunk:
+            resp["end"] = "t%d" % chunk[-1][0]
+        self.reply(200, resp)
+
     def do_POST(self):
         path, _ = self.parts()
         if path == "/test/post":
@@ -111,7 +128,7 @@ class H(BaseHTTPRequestHandler):
             content = {"msgtype": "m.text", "body": b["body"]}
             if b.get("reply_to"):
                 content["m.relates_to"] = {"m.in_reply_to": {"event_id": b["reply_to"]}}
-            return self.reply(200, {"event_id": add(b["room"], USERS["user"], content)})
+            return self.reply(200, {"event_id": add(b["room"], USERS[b.get("as") or "user"], content)})
         if not self.user():
             return
         if path.startswith("/_matrix/client/v3/join/"):

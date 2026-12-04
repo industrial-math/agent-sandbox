@@ -15,7 +15,7 @@ cleanup() { kill "$MOCK" 2>/dev/null; rm -rf "$TMP"; }
 trap cleanup EXIT
 for _ in $(seq 50); do curl -s "$HS/test/sent" > /dev/null && break; sleep 0.1; done
 
-Q='!questions:test' R='!reports:test' N='!notices:test'
+Q='!questions:test' R='!reports:test' N='!notices:test' NOTES='!notes:test'
 cat > "$TMP/matrix.env" <<ENV
 MATRIX_HOMESERVER_URL=$HS
 MATRIX_ACCESS_TOKEN=bot
@@ -23,6 +23,7 @@ MATRIX_ALLOWED_USERS=@user:test
 MATRIX_ROOM_QUESTIONS=$Q
 MATRIX_ROOM_REPORTS=$R
 MATRIX_ROOM_NOTICES=$N
+MATRIX_ROOM_NOTES=$NOTES
 MATRIX_EVENTS=notification stop listen
 MATRIX_LISTEN_TIMEOUT=3
 ENV
@@ -32,8 +33,8 @@ fails=0
 ok()   { echo "ok    $1"; }
 fail() { echo "FAIL  $1${2:+: $2}"; fails=$((fails + 1)); }
 check() { if [ "$2" = "$3" ]; then ok "$1"; else fail "$1" "expected '$3', got '$2'"; fi; }
-post() {   # post ROOM BODY [REPLY_TO]: a message from the user
-    jq -nc --arg r "$1" --arg b "$2" --arg t "${3:-}" '{room: $r, body: $b, reply_to: $t}' \
+post() {   # post ROOM BODY [REPLY_TO] [SENDER]: a message from the user (or agent2)
+    jq -nc --arg r "$1" --arg b "$2" --arg t "${3:-}" --arg a "${4:-}" '{room: $r, body: $b, reply_to: $t, as: $a}' \
         | curl -s -X POST --data-binary @- "$HS/test/post" | jq -r .event_id
 }
 sent_count() { curl -s "$HS/test/sent" | jq --arg r "$1" '[.[] | select(.room == $r)] | length'; }
@@ -80,6 +81,24 @@ wait "$bg"
 ( sleep 1; "$M" --hook <<< '{"hook_event_name":"UserPromptSubmit","session_id":"s2"}'; sleep 0.5; post "$R" "late" > /dev/null ) & bg=$!
 check "a terminal prompt cancels the listener" "$(stop s2)" 0
 wait "$bg"
+
+# The notes room: a library read in full on demand, never a wake
+"$M" read > /dev/null   # what earlier tests left unread
+"$M" note "Benchmark baseline: 41.2 s on main" \
+    && check "note goes to the notes room" "$(curl -s "$HS/test/sent" | jq -r 'last.room')" "$NOTES"
+post "$NOTES" "Use the full dataset from now on" > /dev/null
+post "$NOTES" "Cluster quota resets on Mondays" "" agent2 > /dev/null
+sed -i 's/^MATRIX_LISTEN_ROOMS=.*//; $a MATRIX_LISTEN_ROOMS=reports questions notes' "$TMP/matrix.env"
+check "a note never wakes Claude, even in MATRIX_LISTEN_ROOMS" "$(stop s3 "" & sleep 1; post "$NOTES" "another note" > /dev/null; wait)" 0
+check "read skips the notes room" "$("$M" read)" "(no new messages)"
+"$M" read -r notes > /dev/null 2>&1 && fail "read -r notes points to matrix notes" || ok "read -r notes points to matrix notes"
+notes=$("$M" notes)
+check "notes lists every sender, oldest first" "$(grep -o '@[a-z0-9]*:test' <<< "$notes" | tr '\n' ' ')" "@bot:test @bot:test @user:test @agent2:test @user:test "
+check "notes -n keeps the newest" "$("$M" notes -n 1 | sed -n 2p)" "another note"
+check "notes -s searches" "$("$M" notes -s QUOTA | sed -n 2p)" "Cluster quota resets on Mondays"
+for i in $(seq 120); do post "$NOTES" "bulk $i" > /dev/null; done
+check "notes --all pages through the whole history" "$("$M" notes --all | grep -c '^bulk ')" 120
+check "notes shows 50 by default" "$("$M" notes | grep -c '^\[')" 50
 
 echo
 [ "$fails" = 0 ] && echo "All matrix tests passed." || { echo "$fails matrix test(s) failed."; exit 1; }
