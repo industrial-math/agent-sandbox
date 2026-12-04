@@ -23,8 +23,8 @@ die() { echo "matrix: $*" >&2; exit 1; }
 # Settings
 # ---------------------------------------------------------------------------
 declare -A ROOM=()   # purpose (lower case) -> room ID or alias
-MATRIX_HOMESERVER_URL= MATRIX_ACCESS_TOKEN= MATRIX_ALLOWED_USERS= MATRIX_EVENTS=
-MATRIX_LISTEN_ROOMS= MATRIX_LISTEN_TIMEOUT= MATRIX_ASK_WAIT= MATRIX_TITLE=
+MATRIX_HOMESERVER_URL='' MATRIX_ACCESS_TOKEN='' MATRIX_ALLOWED_USERS='' MATRIX_EVENTS=''
+MATRIX_LISTEN_ROOMS='' MATRIX_LISTEN_TIMEOUT='' MATRIX_ASK_WAIT='' MATRIX_TITLE=''
 load_settings() {
     local line key val
     [ -r "$ENV_FILE" ] || die "no settings ($ENV_FILE not readable); is the add-on configured?"
@@ -273,7 +273,7 @@ cmd_read() {
     while :; do
         left=$(( end - $(date +%s) )); [ "$left" -gt 0 ] || left=0
         # First read of these rooms: the last few messages
-        out=$(sync_rooms "$rooms" "$since" $(( left < 30 ? left : 30 )) $([ -z "$since" ] && echo 10)) \
+        out=$(sync_rooms "$rooms" "$since" $(( left < 30 ? left : 30 )) "$([ -z "$since" ] && echo 10)") \
             || die "sync failed: $(api_error "$out")"
         since=$(jq -r '.next_batch' <<< "$out")
         printf '%s' "$since" > "$cursor"
