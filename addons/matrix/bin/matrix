@@ -4,19 +4,23 @@
 #   matrix send [-r ROOM] [--notice] MESSAGE...   post a message ("-" reads stdin)
 #   matrix ask  [-r ROOM] [-w SECONDS] QUESTION... post a question, wait for the answer
 #   matrix read [-r ROOM] [-w SECONDS]            new messages from the user, all rooms
+#                                                 but notes
+#   matrix note MESSAGE...                        add a note to the notes room
+#   matrix notes [-n N | --all] [-s TEXT]         the notes room's history, every sender
 #   matrix rooms                                  the configured rooms
 #   matrix --test                                 join the rooms, post a test message
 #   matrix --hook | --hook-listen                 Claude Code hooks (JSON on stdin)
 #
 # ROOM is a purpose (questions, reports, notices, or any MATRIX_ROOM_<NAME> in the
 # settings) or a room ID / alias. Defaults: send: notices, ask: questions. Only messages
-# from MATRIX_ALLOWED_USERS are read. Settings come from the mounted env file
+# from MATRIX_ALLOWED_USERS are read, except in the notes room (MATRIX_ROOM_NOTES): a
+# shared library that only `matrix notes` reads and that never wakes the agent. Settings come from the mounted env file
 # (MATRIX_ENV_FILE, default /run/agent-sandbox/addons/matrix.env), parsed, not sourced.
 set -euo pipefail
 
 ENV_FILE=${MATRIX_ENV_FILE:-/run/agent-sandbox/addons/matrix.env}
 STATE=${MATRIX_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/agent-sandbox/matrix}
-usage() { sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'; }
 die() { echo "matrix: $*" >&2; exit 1; }
 
 # ---------------------------------------------------------------------------
@@ -180,10 +184,18 @@ fmt() {   # fmt MESSAGE_JSON: a message for the agent to read
     printf '[%s] %s%s%s:\n%s\n\n' "$room" "$who" "${when:+ at $when}" \
         "$(jq -r 'if .edited then " (edit)" else "" end' <<< "$m")" "$(jq -r .body <<< "$m")"
 }
-all_rooms_json() {
+# notes_id: the notes room's ID, empty without one (it has no default room)
+notes_id() { [ -z "${ROOM[notes]:-}" ] || room_id notes; }
+# without_notes: room IDs on stdin, one per line -> JSON list without the notes room
+without_notes() {
+    local notes
+    notes=$(notes_id) || exit 1
+    { grep . || true; } | { grep -vxF "${notes:-//none//}" || true; } | sort -u | jq -R . | jq -sc .
+}
+all_rooms_json() {   # every room but notes, which never takes part in read or wakes
     local p id ids=()
     for p in "${!ROOM[@]}"; do id=$(room_id "$p") || exit 1; ids+=("$id"); done
-    printf '%s\n' "${ids[@]}" | sort -u | jq -R . | jq -sc .
+    printf '%s\n' "${ids[@]}" | without_notes
 }
 text_arg() {   # the message: arguments, or stdin for "-"
     if [ "$*" = "-" ]; then cat; else printf '%s' "$*"; fi
@@ -292,7 +304,11 @@ cmd_read() {
     done
     [[ "$wait" =~ ^[0-9]+$ ]] || die "-w needs seconds"
     need_allowed
-    if [ -n "$room" ]; then room=$(room_id "$room"); rooms="[\"$room\"]"; else rooms=$(all_rooms_json); fi
+    if [ -n "$room" ]; then
+        room=$(room_id "$room")
+        [ "$room" != "$(notes_id)" ] || die "the notes room is read with 'matrix notes'"
+        rooms="[\"$room\"]"
+    else rooms=$(all_rooms_json); fi
     cursor=$STATE/cursor-$(printf '%s' "$rooms" | md5sum | cut -c1-16)
     since=$(cat "$cursor" 2>/dev/null || true)
     end=$(( $(date +%s) + wait ))
@@ -313,6 +329,48 @@ cmd_read() {
         [ "$n" -eq 0 ] && [ "$left" -gt 0 ] || break
     done
     [ "$n" -gt 0 ] || echo "(no new messages)"
+}
+
+cmd_note() {
+    local id text
+    [ $# -gt 0 ] || { usage >&2; exit 2; }
+    id=$(notes_id); [ -n "$id" ] || die "no notes room (set MATRIX_ROOM_NOTES)"
+    text=$(text_arg "$@")
+    [ -n "$text" ] || die "empty note"
+    send_msg "$id" "$text" > /dev/null
+}
+
+# The notes room's history, oldest first, from every sender (you, the user, other
+# agents): paged backwards with /messages until N notes. Reading it marks nothing.
+cmd_notes() {
+    local n=50 search="" id from="" out filter all="[]" chunk q
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            -n)           n=${2:?-n needs a number}; shift 2 ;;
+            --all)        n=100000; shift ;;
+            -s|--search)  search=${2:?-s needs text}; shift 2 ;;
+            *)            usage >&2; exit 2 ;;
+        esac
+    done
+    [[ "$n" =~ ^[0-9]+$ ]] || die "-n needs a number"
+    id=$(notes_id); [ -n "$id" ] || die "no notes room (set MATRIX_ROOM_NOTES)"
+    filter='{"types":["m.room.message"]}'
+    while :; do
+        q="dir=b&limit=100&filter=$(uri "$filter")"
+        [ -z "$from" ] || q+="&from=$(uri "$from")"
+        out=$(api GET "/rooms/$(uri "$id")/messages?$q") || die "can't read the notes: $(api_error "$out")"
+        chunk=$(jq -c --arg s "${search,,}" '[.chunk[]?
+            | select(.type == "m.room.message" and (.content.body // "") != "")
+            | select(.content["m.relates_to"].rel_type != "m.replace")
+            | select($s == "" or ((.content.body | ascii_downcase) | contains($s)))]' <<< "$out")
+        all=$(jq -c --argjson c "$chunk" '. + $c' <<< "$all")
+        from=$(jq -r '.end // empty' <<< "$out")
+        [ -n "$from" ] && [ "$(jq length <<< "$all")" -lt "$n" ] \
+            && [ "$(jq '.chunk | length' <<< "$out")" -gt 0 ] || break
+    done
+    jq -r --argjson n "$n" '.[:$n] | reverse | .[]
+        | "[\(.origin_server_ts / 1000 | strftime("%Y-%m-%d %H:%M"))] \(.sender):\n\(.content.body)\n"' <<< "$all"
+    [ "$(jq length <<< "$all")" -gt 0 ] || echo "(no notes${search:+ matching '$search'})"
 }
 
 cmd_rooms() {
@@ -404,7 +462,8 @@ hook_listen() {
         p=${p//,/}; [ -n "$p" ] || continue
         ids+=("$( (room_id "$p") || true)")
     done
-    rooms=$(printf '%s\n' "${ids[@]}" | grep . | sort -u | jq -R . | jq -sc .)
+    # The notes room never wakes Claude, even if listed
+    rooms=$(printf '%s\n' "${ids[@]}" | without_notes) || exit 0
     [ "$rooms" != "[]" ] || exit 0
     since=$(fresh_token "$rooms") || exit 0
     reply=$(wait_reply "$rooms" "$since" "${MATRIX_LISTEN_TIMEOUT:-3600}") || exit 0
@@ -429,6 +488,8 @@ case "${1:-}" in
     send)          shift; load_settings; cmd_send "$@" ;;
     ask)           shift; load_settings; cmd_ask "$@" ;;
     read)          shift; load_settings; cmd_read "$@" ;;
+    note)          shift; load_settings; cmd_note "$@" ;;
+    notes)         shift; load_settings; cmd_notes "$@" ;;
     rooms)         shift; load_settings; cmd_rooms ;;
     --test)        load_settings; cmd_test ;;
     --hook)        hook ;;
