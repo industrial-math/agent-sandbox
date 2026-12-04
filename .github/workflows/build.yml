@@ -38,6 +38,14 @@ jobs:
           echo "julia=$(curl -fsSL https://julialang-s3.julialang.org/bin/versions.json \
             | jq -r 'to_entries | map(select(.value.stable)) | sort_by(.key | split(".") | map(tonumber)) | last | .key')" >> "$GITHUB_OUTPUT"
 
+  addons:
+    # Add-on clients against mock servers, no containers
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: matrix
+        run: tests/matrix.sh
+
   gateway:
     needs: versions
     runs-on: ubuntu-24.04

@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+# Tests of the matrix add-on's client (addons/matrix/bin/matrix) against a mock
+# homeserver (tests/matrix-mock.py) that caches /sync answers like Synapse does.
+# Needs bash, curl, jq and python3; no containers.
+#
+#   tests/matrix.sh [PATH_TO_MATRIX]     (default: addons/matrix/bin/matrix)
+set -uo pipefail
+HERE=$(cd "$(dirname "$0")" && pwd)
+M=${1:-$HERE/../addons/matrix/bin/matrix}
+PORT=${MATRIX_MOCK_PORT:-18448}
+HS=http://127.0.0.1:$PORT
+TMP=$(mktemp -d)
+python3 -I "$HERE/matrix-mock.py" "$PORT" & MOCK=$!
+cleanup() { kill "$MOCK" 2>/dev/null; rm -rf "$TMP"; }
+trap cleanup EXIT
+for _ in $(seq 50); do curl -s "$HS/test/sent" > /dev/null && break; sleep 0.1; done
+
+Q='!questions:test' R='!reports:test' N='!notices:test'
+cat > "$TMP/matrix.env" <<ENV
+MATRIX_HOMESERVER_URL=$HS
+MATRIX_ACCESS_TOKEN=bot
+MATRIX_ALLOWED_USERS=@user:test
+MATRIX_ROOM_QUESTIONS=$Q
+MATRIX_ROOM_REPORTS=$R
+MATRIX_ROOM_NOTICES=$N
+MATRIX_EVENTS=notification stop listen
+MATRIX_LISTEN_TIMEOUT=3
+ENV
+export MATRIX_ENV_FILE=$TMP/matrix.env MATRIX_STATE_DIR=$TMP/state
+
+fails=0
+ok()   { echo "ok    $1"; }
+fail() { echo "FAIL  $1${2:+: $2}"; fails=$((fails + 1)); }
+check() { if [ "$2" = "$3" ]; then ok "$1"; else fail "$1" "expected '$3', got '$2'"; fi; }
+post() {   # post ROOM BODY [REPLY_TO]: a message from the user
+    jq -nc --arg r "$1" --arg b "$2" --arg t "${3:-}" '{room: $r, body: $b, reply_to: $t}' \
+        | curl -s -X POST --data-binary @- "$HS/test/post" | jq -r .event_id
+}
+sent_count() { curl -s "$HS/test/sent" | jq --arg r "$1" '[.[] | select(.room == $r)] | length'; }
+# One Claude Code Stop: the report hook and the background listener (asyncRewake),
+# as Claude Code runs them. Prints the listener's exit code; its stderr goes to $TMP/wake.
+stop() {
+    local in
+    in=$(jq -nc --arg s "${1:-s1}" '{hook_event_name: "Stop", session_id: $s, cwd: "/workspace/proj", last_assistant_message: "done"}')
+    "$M" --hook <<< "$in" &
+    "$M" --hook-listen <<< "$in" 2> "$TMP/wake" &
+    local l=$!
+    [ -z "${2:-}" ] || { sleep 1; post "$R" "$2" > /dev/null; }
+    wait "$l"; echo $?
+    wait
+}
+
+"$M" --test > /dev/null && ok "--test joins and posts" || fail "--test joins and posts"
+"$M" send "hello" && check "send goes to notices" "$(curl -s "$HS/test/sent" | jq -r 'last | "\(.room) \(.body)"')" "$N hello"
+
+# One reply wakes Claude once: Claude answers, stops again, and the next listener must
+# not hand out the same message (Synapse's cached initial sync gave it an old token).
+check "a reply after a stop wakes Claude" "$(stop s1 "Message received")" 2
+grep -q "Message received" "$TMP/wake" && ok "the wake carries the reply" || fail "the wake carries the reply" "$(cat "$TMP/wake")"
+check "the next stop doesn't wake again" "$(stop s1)" 0
+check "nor the one after" "$(stop s1)" 0
+check "every stop posted a report" "$(sent_count "$R")" 4   # --test + 3 stops
+
+# read: not what a wake already delivered, new messages once
+check "read doesn't repeat a delivered reply" "$("$M" read -r reports)" "(no new messages)"
+post "$R" "second note" > /dev/null
+"$M" read -r reports | grep -q "second note" && ok "read shows a new message" || fail "read shows a new message"
+check "read shows it only once" "$("$M" read -r reports)" "(no new messages)"
+check "nor does a later stop wake with it" "$(stop s1)" 0
+
+# ask: a message from before the question is no answer, a reply to it is
+post "$Q" "older chatter" > /dev/null
+check "ask ignores messages from before the question" "$("$M" ask -w 2 "Q1?" 2>/dev/null; echo "rc=$?")" "rc=3"
+( sleep 1; ev=$(curl -s "$HS/test/sent" | jq -r 'last.event_id')
+  post "$Q" "about something else" '$ev1'; sleep 0.3; post "$Q" "yes" "$ev"; ) > /dev/null & bg=$!
+check "ask takes the reply to the question, not one to another message" "$("$M" ask -w 5 "Q2?")" "yes"
+wait "$bg"
+
+# A prompt typed in the terminal ends the wait
+( sleep 1; "$M" --hook <<< '{"hook_event_name":"UserPromptSubmit","session_id":"s2"}'; sleep 0.5; post "$R" "late" > /dev/null ) & bg=$!
+check "a terminal prompt cancels the listener" "$(stop s2)" 0
+wait "$bg"
+
+echo
+[ "$fails" = 0 ] && echo "All matrix tests passed." || { echo "$fails matrix test(s) failed."; exit 1; }

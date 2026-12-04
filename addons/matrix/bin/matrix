@@ -130,11 +130,14 @@ sync_rooms() {
     [ -z "$2" ] || q+="&since=$(uri "$2")"
     api GET "/sync?$q" "" $(( $3 + 30 ))
 }
-# messages SYNC_JSON: the allowed users' messages, one JSON object per line
+# messages SYNC_JSON [AFTER_EVENT_ID]: the allowed users' messages, one JSON object per
+# line; with AFTER_EVENT_ID, only those after that event in its room's timeline
 messages() {
-    jq -c --argjson allowed "$ALLOWED" '
+    jq -c --argjson allowed "$ALLOWED" --arg after "${2:-}" '
         (.rooms.join // {}) | to_entries[] | .key as $room
-        | .value.timeline.events[]?
+        | (.value.timeline.events // []) as $evs
+        | ([$evs[].event_id] | index($after)) as $i
+        | (if $after != "" and $i != null then $evs[($i + 1):] else $evs end)[]
         | select(.type == "m.room.message" and (.sender as $s | $allowed | index($s)))
         | (.content["m.new_content"] // .content) as $c
         | {room: $room, id: .event_id, sender: .sender, ts: .origin_server_ts,
@@ -154,9 +157,19 @@ mark_seen() {
         tail -n 200 "$STATE/$SEEN" > "$STATE/$SEEN.tmp" && mv "$STATE/$SEEN.tmp" "$STATE/$SEEN"
     fi
 }
-fresh_token() {   # fresh_token ROOM_IDS_JSON: a sync token for "from now on"
-    local out
-    out=$(sync_rooms "$1" "" 0 0) || die "sync failed: $(api_error "$out")"
+# fresh_token ROOM_IDS_JSON: a sync token for "from now on". Servers cache identical
+# /sync requests (Synapse: for 2 minutes, keyed on the timeout among others), and a
+# cached initial sync hands out an old token: every hook would then see the same
+# message again. A timeout no earlier call used gets a fresh answer (an initial sync
+# doesn't wait for it); the seen list below is the second line of defence.
+fresh_token() {
+    local out filter
+    filter=$(jq -nc --argjson r "$1" '{
+        presence: {types: []}, account_data: {types: []},
+        room: {rooms: $r, timeline: {limit: 0}, state: {types: []},
+               ephemeral: {types: []}, account_data: {types: []}}}')
+    out=$(api GET "/sync?filter=$(uri "$filter")&timeout=$(( $(date +%s%N) / 1000000 % 100000 + 1 ))") \
+        || die "sync failed: $(api_error "$out")"
     jq -r '.next_batch' <<< "$out"
 }
 fmt() {   # fmt MESSAGE_JSON: a message for the agent to read
@@ -199,10 +212,13 @@ cmd_send() {
 }
 
 # wait_reply ROOMS_JSON SINCE SECONDS [EVENT_ID]: the first message of an allowed user
-# (a reply to EVENT_ID first), as JSON; 1 after SECONDS without one. Exits when $STOP_FILE
-# no longer holds $STOP_TOKEN (the listener was replaced or cancelled).
+# that wasn't handed out before (with EVENT_ID: posted after it, a reply to it first), as
+# JSON; 1 after SECONDS without one. Exits when $STOP_FILE no longer holds $STOP_TOKEN
+# (the listener was replaced or cancelled).
 wait_reply() {
-    local rooms=$1 since=$2 end=$(( $(date +%s) + $3 )) ev=${4:-} out msgs pick left
+    local rooms=$1 since=$2 end=$(( $(date +%s) + $3 )) ev=${4:-} out msgs pick left m
+    local found=1 after=""
+    [ -z "$ev" ] || found=0
     while :; do
         left=$(( end - $(date +%s) ))
         [ "$left" -gt 0 ] || return 1
@@ -212,7 +228,17 @@ wait_reply() {
         fi
         since=$(jq -r '.next_batch // empty' <<< "$out")
         [ -n "$since" ] || { sleep 5; since=$2; continue; }
-        msgs=$(messages "$out")
+        # Messages before our own question can't answer it (a token from an older,
+        # cached sync starts before it). A gap in the timeline counts as past it.
+        after=""
+        if [ "$found" = 0 ]; then
+            if jq -e --arg e "$ev" 'any(.rooms.join[]?.timeline; any(.events[]?; .event_id == $e) or .limited == true)' \
+                    <<< "$out" > /dev/null; then
+                found=1 after=$ev
+            else continue; fi
+        fi
+        msgs=$(messages "$out" "$after" | while IFS= read -r m; do
+            seen "$(jq -r .id <<< "$m")" || printf '%s\n' "$m"; done)
         [ -n "$msgs" ] || continue
         pick=""
         [ -n "$ev" ] && pick=$(jq -c --arg e "$ev" 'select(.reply_to == $e)' <<< "$msgs" | head -n 1)
@@ -282,6 +308,7 @@ cmd_read() {
             [ -n "$m" ] || continue
             seen "$(jq -r .id <<< "$m")" && continue
             fmt "$m"; n=$((n + 1))
+            mark_seen "$(jq -r .id <<< "$m")"
         done <<< "$msgs"
         [ "$n" -eq 0 ] && [ "$left" -gt 0 ] || break
     done
