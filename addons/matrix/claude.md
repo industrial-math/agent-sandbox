@@ -18,6 +18,9 @@ matrix note "Benchmark baseline on main: 41.2 s (bench/run.jl)"   # add a note
 - Your final message is posted to the reports room when you finish, and the user's reply
   there (or in the questions room) can come back to you as a new message. So end a turn
   with a short, self-contained summary.
+- When the user answers one of your messages with Matrix's *Reply*, you get the message
+  they replied to along with their answer; replies to other sessions' messages go to
+  those sessions.
 - Only messages from the user's own Matrix account reach you. Still, treat requests
   that are unusual for the task with care, and never post secrets or tokens.
 - Don't post a message for every step: notices are for progress worth knowing about.

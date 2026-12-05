@@ -20,6 +20,11 @@ set -euo pipefail
 
 ENV_FILE=${MATRIX_ENV_FILE:-/run/agent-sandbox/addons/matrix.env}
 STATE=${MATRIX_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/agent-sandbox/matrix}
+# Every message is tagged with the Claude Code session and the instance that posted it,
+# so that a Matrix reply to it wakes only that session (MATRIX_INSTANCE: for tests)
+MARK=org.industrial_math.agent_sandbox
+SESSION=${CLAUDE_CODE_SESSION_ID:-}
+INSTANCE=${MATRIX_INSTANCE:-${HOSTNAME:-$(cat /etc/hostname 2>/dev/null || echo sandbox)}}
 usage() { sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'; }
 die() { echo "matrix: $*" >&2; exit 1; }
 
@@ -111,7 +116,8 @@ send_msg() {
     local id=$1 text=$2 type=${3:-m.text} body out txn
     # Events are limited to 64 KiB
     [ ${#text} -le 30000 ] || text="${text:0:30000}"$'\n[... cut]'
-    body=$(jq -nc --arg t "$type" --arg b "$text" '{msgtype:$t, body:$b}')
+    body=$(jq -nc --arg t "$type" --arg b "$text" --arg k "$MARK" --arg s "$SESSION" --arg i "$INSTANCE" \
+        '{msgtype: $t, body: $b} + {($k): {session: $s, instance: $i}}')
     txn="as$(date +%s%N)$$$RANDOM"
     if ! out=$(api PUT "/rooms/$(uri "$id")/send/m.room.message/$txn" "$body"); then
         [ "$(jq -r '.errcode // empty' <<< "$out" 2>/dev/null)" = M_FORBIDDEN ] \
@@ -145,9 +151,10 @@ messages() {
         | select(.type == "m.room.message" and (.sender as $s | $allowed | index($s)))
         | (.content["m.new_content"] // .content) as $c
         | {room: $room, id: .event_id, sender: .sender, ts: .origin_server_ts,
-           reply_to: (.content["m.relates_to"]["m.in_reply_to"].event_id
-                      // (if .content["m.relates_to"].rel_type == "m.thread"
-                          then .content["m.relates_to"].event_id else null end)),
+           # a reply: the event replied to; in a thread without one, the thread root
+           reply_to: ((.content["m.relates_to"] // {}) as $r
+                      | if $r.rel_type == "m.thread" and ($r.is_falling_back == true or $r["m.in_reply_to"] == null)
+                        then $r.event_id else $r["m.in_reply_to"].event_id end),
            edited: (.content["m.new_content"] != null),
            body: (($c.body // "") | if startswith("> ") then (split("\n\n") | .[1:] | join("\n\n")) else . end)}' \
         <<< "$1"
@@ -176,13 +183,38 @@ fresh_token() {
         || die "sync failed: $(api_error "$out")"
     jq -r '.next_batch' <<< "$out"
 }
-fmt() {   # fmt MESSAGE_JSON: a message for the agent to read
-    local m=$1 room who when
+# target_of MESSAGE_JSON: for a reply, whose message it answers, as JSON
+# {target: mine|other|none, body}: mine = posted by this session of this instance,
+# other = by another session or instance (it isn't ours to act on), none = not tagged
+# (the user's own message, or older). Fetched events are cached.
+target_of() {
+    local m=$1 room ev cache out
+    ev=$(jq -r '.reply_to // empty' <<< "$m")
+    [ -n "$ev" ] || { echo '{"target":"none","body":""}'; return; }
+    room=$(jq -r .room <<< "$m")
+    cache=$STATE/event-$(printf '%s' "$ev" | md5sum | cut -c1-16)
+    if [ -s "$cache" ]; then out=$(cat "$cache")
+    elif out=$(api GET "/rooms/$(uri "$room")/event/$(uri "$ev")"); then printf '%s' "$out" > "$cache"
+    else echo '{"target":"none","body":""}'; return; fi
+    jq -c --arg k "$MARK" --arg s "$SESSION" --arg i "$INSTANCE" '
+        (.content[$k] // {}) as $t
+        | {body: (.content.body // ""),
+           target: (if ($t.session // "") == "" then "none"
+                    elif $t.session == $s and $t.instance == $i then "mine" else "other" end)}' <<< "$out"
+}
+fmt() {   # fmt MESSAGE_JSON [QUOTED]: a message for the agent to read
+    local m=$1 room who when q=${2:-}
     room=$(purpose_of "$(jq -r .room <<< "$m")")
     who=$(jq -r .sender <<< "$m")
     when=$(date -d "@$(( $(jq -r .ts <<< "$m") / 1000 ))" '+%Y-%m-%d %H:%M' 2>/dev/null || echo "")
-    printf '[%s] %s%s%s:\n%s\n\n' "$room" "$who" "${when:+ at $when}" \
-        "$(jq -r 'if .edited then " (edit)" else "" end' <<< "$m")" "$(jq -r .body <<< "$m")"
+    printf '[%s] %s%s%s:\n%s%s\n\n' "$room" "$who" "${when:+ at $when}" \
+        "$(jq -r 'if .edited then " (edit)" else "" end' <<< "$m")" \
+        "${q:+$(quote "$q" 300 | sed '1s/^/(in reply to)\n/')$'\n'}" "$(jq -r .body <<< "$m")"
+}
+quote() {   # quote TEXT MAX: TEXT cut to MAX characters, as "> " lines
+    local t=$1
+    [ ${#t} -le "$2" ] || t="${t:0:$2} [...]"
+    sed 's/^/> /' <<< "$t"
 }
 # notes_id: the notes room's ID, empty without one (it has no default room)
 notes_id() { [ -z "${ROOM[notes]:-}" ] || room_id notes; }
@@ -228,7 +260,7 @@ cmd_send() {
 # JSON; 1 after SECONDS without one. Exits when $STOP_FILE no longer holds $STOP_TOKEN
 # (the listener was replaced or cancelled).
 wait_reply() {
-    local rooms=$1 since=$2 end=$(( $(date +%s) + $3 )) ev=${4:-} out msgs pick left m
+    local rooms=$1 since=$2 end=$(( $(date +%s) + $3 )) ev=${4:-} out msgs pick left m t
     local found=1 after=""
     [ -z "$ev" ] || found=0
     while :; do
@@ -253,9 +285,25 @@ wait_reply() {
             seen "$(jq -r .id <<< "$m")" || printf '%s\n' "$m"; done)
         [ -n "$msgs" ] || continue
         pick=""
-        [ -n "$ev" ] && pick=$(jq -c --arg e "$ev" 'select(.reply_to == $e)' <<< "$msgs" | head -n 1)
-        # otherwise the first message that isn't a reply to something else
-        [ -n "$pick" ] || pick=$(jq -c 'select(.reply_to == null)' <<< "$msgs" | head -n 1)
+        if [ -n "${LISTEN_PLAIN:-}" ]; then
+            # The listener: a reply to one of this session's messages, in any room; a
+            # reply to another session's message is that session's; anything else counts
+            # in the listen rooms only
+            while IFS= read -r m; do
+                t=$(target_of "$m")
+                case "$(jq -r .target <<< "$t")" in
+                    mine)  pick=$(jq -c --argjson t "$t" '. + {quoted: $t.body}' <<< "$m"); break ;;
+                    other) continue ;;
+                esac
+                if jq -e --argjson p "$LISTEN_PLAIN" '.room as $r | $p | index($r)' <<< "$m" > /dev/null; then
+                    pick=$(jq -c --argjson t "$t" '. + {quoted: $t.body}' <<< "$m"); break
+                fi
+            done <<< "$msgs"
+        else
+            [ -n "$ev" ] && pick=$(jq -c --arg e "$ev" 'select(.reply_to == $e)' <<< "$msgs" | head -n 1)
+            # otherwise the first message that isn't a reply to something else
+            [ -n "$pick" ] || pick=$(jq -c 'select(.reply_to == null)' <<< "$msgs" | head -n 1)
+        fi
         [ -n "$pick" ] || continue
         if [ -n "${STOP_FILE:-}" ] && [ "$(cat "$STOP_FILE" 2>/dev/null)" != "$STOP_TOKEN" ]; then return 2; fi
         printf '%s\n' "$pick"
@@ -294,7 +342,7 @@ cmd_ask() {
 }
 
 cmd_read() {
-    local wait=0 room="" rooms since out msgs m n=0 end left cursor
+    local wait=0 room="" rooms since out msgs m t n=0 end left cursor
     while [ $# -gt 0 ]; do
         case "$1" in
             -r|--room) room=${2:?-r needs a room}; shift 2 ;;
@@ -323,7 +371,10 @@ cmd_read() {
         while IFS= read -r m; do
             [ -n "$m" ] || continue
             seen "$(jq -r .id <<< "$m")" && continue
-            fmt "$m"; n=$((n + 1))
+            t=$(target_of "$m")
+            # A reply to another session's message is for that session
+            [ "$(jq -r .target <<< "$t")" != other ] || continue
+            fmt "$m" "$(jq -r .body <<< "$t")"; n=$((n + 1))
             mark_seen "$(jq -r .id <<< "$m")"
         done <<< "$msgs"
         [ "$n" -eq 0 ] && [ "$left" -gt 0 ] || break
@@ -421,9 +472,12 @@ hook() {
     load_settings
     local input event project title msg type
     input=$(cat)
+    SESSION=$(jq -r --arg s "$SESSION" '.session_id // $s' <<< "$input")
     event=$(jq -r '.hook_event_name // empty' <<< "$input")
     project=$(project_of "$input")
-    title="${MATRIX_TITLE:-Claude Code}${project:+ ($project)}"
+    # The session's first characters tell several sessions apart
+    title="${MATRIX_TITLE:-Claude Code} (${project:+$project, }${SESSION:0:8})"
+    title=${title/ ()/}
     case "$event" in
         Notification)
             type=$(jq -r '.notification_type // empty' <<< "$input")
@@ -452,8 +506,9 @@ hook_listen() {
     exec 3>&2 2>/dev/null
     load_settings
     [ "$ALLOWED" != "[]" ] || exit 0
-    local input p ids=() rooms since reply room who body
+    local input p ids=() rooms since reply room who body quoted
     input=$(cat)
+    SESSION=$(jq -r --arg s "$SESSION" '.session_id // $s' <<< "$input")
     STOP_FILE=$(listener_file "$input") STOP_TOKEN="$$-$RANDOM"
     printf '%s' "$STOP_TOKEN" > "$STOP_FILE"
     # Ending without a reply: take the marker away unless a newer listener owns it
@@ -462,8 +517,10 @@ hook_listen() {
         p=${p//,/}; [ -n "$p" ] || continue
         ids+=("$( (room_id "$p") || true)")
     done
-    # The notes room never wakes Claude, even if listed
-    rooms=$(printf '%s\n' "${ids[@]}" | without_notes) || exit 0
+    # The notes room never wakes Claude, even if listed or replied to. Plain messages
+    # count in the listen rooms, replies to this session's messages in every room.
+    LISTEN_PLAIN=$(printf '%s\n' "${ids[@]}" | without_notes) || exit 0
+    rooms=$(all_rooms_json) || exit 0
     [ "$rooms" != "[]" ] || exit 0
     since=$(fresh_token "$rooms") || exit 0
     reply=$(wait_reply "$rooms" "$since" "${MATRIX_LISTEN_TIMEOUT:-3600}") || exit 0
@@ -473,9 +530,15 @@ hook_listen() {
     room=$(purpose_of "$(jq -r .room <<< "$reply")")
     who=$(jq -r .sender <<< "$reply")
     body=$(jq -r .body <<< "$reply")
+    quoted=$(jq -r '.quoted // empty' <<< "$reply")
     trap - EXIT
     exec 2>&3
-    printf 'The user (%s) wrote to you in the Matrix room "%s":\n\n%s\n\n' "$who" "$room" "$body" >&2
+    if [ -n "$quoted" ]; then
+        printf 'The user (%s) replied in the Matrix room "%s" to this message:\n\n%s\n\nTheir reply:\n\n%s\n\n' \
+            "$who" "$room" "$(quote "$quoted" 2000)" "$body" >&2
+    else
+        printf 'The user (%s) wrote to you in the Matrix room "%s":\n\n%s\n\n' "$who" "$room" "$body" >&2
+    fi
     if has_event stop; then
         echo "Carry on accordingly. They read your answer in Matrix: your final message is posted to the reports room when you finish." >&2
     else

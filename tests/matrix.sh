@@ -100,5 +100,47 @@ for i in $(seq 120); do post "$NOTES" "bulk $i" > /dev/null; done
 check "notes --all pages through the whole history" "$("$M" notes --all | grep -c '^bulk ')" 120
 check "notes shows 50 by default" "$("$M" notes | grep -c '^\[')" 50
 
+# Matrix replies wake only the session whose message they answer, in any room, and
+# carry the message replied to. Several sessions (and instances) listen at once.
+"$M" read > /dev/null
+sed -i 's/^MATRIX_LISTEN_ROOMS=.*/MATRIX_LISTEN_ROOMS=reports/' "$TMP/matrix.env"
+listen() {   # listen SESSION [INSTANCE]: a Stop listener; exit code -> $TMP/rc-SESSION
+    jq -nc --arg s "$1" '{hook_event_name: "Stop", session_id: $s}' \
+        | MATRIX_INSTANCE=${2:-} "$M" --hook-listen 2> "$TMP/wake-$1"
+    echo $? > "$TMP/rc-$1"
+}
+report() {   # report SESSION: its finish report; prints the event ID
+    jq -nc --arg s "$1" '{hook_event_name: "Stop", session_id: $s, last_assistant_message: ("work of " + $s)}' | "$M" --hook
+    curl -s "$HS/test/sent" | jq -r 'last.event_id'
+}
+ev_a=$(report sa); report sb > /dev/null
+listen sa & p1=$!; listen sb & p2=$!; listen sc & p3=$!; sleep 1
+post "$R" "go on with step 2" "$ev_a" > /dev/null
+wait $p1 $p2 $p3
+check "a reply wakes the session it answers" "$(cat "$TMP/rc-sa")" 2
+check "and no other session" "$(cat "$TMP/rc-sb") $(cat "$TMP/rc-sc")" "0 0"
+grep -q "> .*work of sa" "$TMP/wake-sa" && grep -q "go on with step 2" "$TMP/wake-sa" \
+    && ok "the wake quotes the message replied to" || fail "the wake quotes the message replied to" "$(cat "$TMP/wake-sa")"
+ev_n=$(CLAUDE_CODE_SESSION_ID=sb "$M" send "halfway there" && curl -s "$HS/test/sent" | jq -r 'last.event_id')
+listen sa & p1=$!; listen sb & p2=$!; sleep 1
+post "$N" "nice, skip the plots" "$ev_n" > /dev/null
+wait $p1 $p2
+check "a reply in a room outside MATRIX_LISTEN_ROOMS still wakes its session" "$(cat "$TMP/rc-sb") $(cat "$TMP/rc-sa")" "2 0"
+ev_x=$(report sx)
+listen sx elsewhere & p1=$!; sleep 1
+post "$R" "for the other instance" "$ev_x" > /dev/null
+wait $p1
+check "a reply to another instance's message doesn't wake this one" "$(cat "$TMP/rc-sx")" 0
+check "read leaves a reply to another session alone" "$(CLAUDE_CODE_SESSION_ID=sa "$M" read)" "(no new messages)"
+ev_q=$(CLAUDE_CODE_SESSION_ID=sa "$M" send -r reports "which variant?" && curl -s "$HS/test/sent" | jq -r 'last.event_id')
+post "$R" "variant B" "$ev_q" > /dev/null
+check "read shows a reply to its own message with the message" \
+    "$(CLAUDE_CODE_SESSION_ID=sa "$M" read | sed -n 2,3p | tr '\n' '|')" "(in reply to)|> which variant?|"
+CLAUDE_CODE_SESSION_ID=sa "$M" note "a note of sa" && ev_note=$(curl -s "$HS/test/sent" | jq -r 'last.event_id')
+listen sa & p1=$!; sleep 1
+post "$NOTES" "thanks" "$ev_note" > /dev/null
+wait $p1
+check "a reply to a note doesn't wake its author" "$(cat "$TMP/rc-sa")" 0
+
 echo
 [ "$fails" = 0 ] && echo "All matrix tests passed." || { echo "$fails matrix test(s) failed."; exit 1; }
