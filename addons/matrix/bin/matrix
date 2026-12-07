@@ -333,6 +333,15 @@ cmd_ask() {
     ev=$(send_msg "$id" "$text")
     if reply=$(wait_reply "[\"$id\"]" "$since" "$wait" "$ev"); then
         mark_seen "$(jq -r .id <<< "$reply")"
+        # The answer alone on stdout (answer=$(matrix ask ...)); who answered, how, and
+        # to which question on stderr, which the agent sees too
+        if [ "$(jq -r .reply_to <<< "$reply")" = "$ev" ]; then
+            printf 'matrix: answer from %s, a Matrix reply to your question:\n%s\n' \
+                "$(jq -r .sender <<< "$reply")" "$(quote "$text" 300)" >&2
+        else
+            printf 'matrix: answer from %s, a plain message after your question:\n%s\n' \
+                "$(jq -r .sender <<< "$reply")" "$(quote "$text" 300)" >&2
+        fi
         jq -r .body <<< "$reply"
         return 0
     fi
