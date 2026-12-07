@@ -74,8 +74,14 @@ post "$Q" "older chatter" > /dev/null
 check "ask ignores messages from before the question" "$("$M" ask -w 2 "Q1?" 2>/dev/null; echo "rc=$?")" "rc=3"
 ( sleep 1; ev=$(curl -s "$HS/test/sent" | jq -r 'last.event_id')
   post "$Q" "about something else" '$ev1'; sleep 0.3; post "$Q" "yes" "$ev"; ) > /dev/null & bg=$!
-check "ask takes the reply to the question, not one to another message" "$("$M" ask -w 5 "Q2?")" "yes"
+check "ask takes the reply to the question, not one to another message" "$("$M" ask -w 5 "Q2?" 2> "$TMP/ask-err")" "yes"
 wait "$bg"
+check "ask says on stderr it was a reply, quoting the question" "$(tr '\n' '|' < "$TMP/ask-err")" \
+    "matrix: answer from @user:test, a Matrix reply to your question:|> Q2?|"
+( sleep 1; post "$Q" "plain answer" ) > /dev/null & bg=$!
+"$M" ask -w 5 "Q3?" > /dev/null 2> "$TMP/ask-err"; wait "$bg"
+check "ask says on stderr when the answer was a plain message" "$(head -n 1 "$TMP/ask-err")" \
+    "matrix: answer from @user:test, a plain message after your question:"
 
 # A prompt typed in the terminal ends the wait
 ( sleep 1; "$M" --hook <<< '{"hook_event_name":"UserPromptSubmit","session_id":"s2"}'; sleep 0.5; post "$R" "late" > /dev/null ) & bg=$!

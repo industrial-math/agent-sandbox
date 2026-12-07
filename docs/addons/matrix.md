@@ -128,7 +128,9 @@ can share one notes room, each with its own bot account invited.
   instructions.
 
 `matrix ask` prefers a message that replies to the question (Matrix's *Reply*), and
-otherwise takes your next message in the room. Without an answer within the wait it
+otherwise takes your next message in the room. It prints the answer alone on stdout, so
+`answer=$(matrix ask …)` works, and on stderr who answered, whether it was a *Reply* or a
+plain message, and the question. Without an answer within the wait it
 exits 3; your later answer comes back through `matrix read` or, once Claude has finished,
 the `listen` hook. Messages handed out by `ask` or `listen` aren't repeated by `read`.
 
