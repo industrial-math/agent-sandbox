@@ -1,8 +1,8 @@
 # agent-sandbox
 
-[![AI generation](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/industrial-math/agent-sandbox/badges/ai-generation.json)](https://github.com/industrial-math/.github/blob/main/.github/CONTRIBUTING.md#g-generation)
-[![Human review](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/industrial-math/agent-sandbox/badges/ai-human-review.json)](https://github.com/industrial-math/.github/blob/main/.github/CONTRIBUTING.md#h-human-review)
-[![AI review](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/industrial-math/agent-sandbox/badges/ai-review.json)](https://github.com/industrial-math/.github/blob/main/.github/CONTRIBUTING.md#a-ai-review)
+[![AI generation](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/industrial-math/agent-sandbox/badges/ai-generation.json)](https://www.industrial-mathematics.org/aisignoff/levels/#generation-g0-to-g3)
+[![Human review](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/industrial-math/agent-sandbox/badges/ai-human-review.json)](https://www.industrial-mathematics.org/aisignoff/levels/#human-review-h0-to-h3)
+[![AI review](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/industrial-math/agent-sandbox/badges/ai-review.json)](https://www.industrial-mathematics.org/aisignoff/levels/#ai-review-a0-to-a3)
 
 Sandboxed containers for running Claude Code or OpenAI Codex (and similar coding agents)
 with `--dangerously-skip-permissions` / `--yolo`, without handing them your machine or your
