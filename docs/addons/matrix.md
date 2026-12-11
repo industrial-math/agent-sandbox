@@ -35,7 +35,9 @@ its reports. Both can run together.
   loaded in every session; other add-ons' hooks are kept):
   - `notification`: Claude waits for a permission or asks you something: posted to
     questions. (The "waiting for your input" reminder is skipped when `stop` is on.)
-  - `stop`: Claude finished a turn: its final message is posted to reports.
+  - `stop`: Claude finished a turn: its final message is posted to reports. When Claude
+    can publish [artifacts](claude-code.md#artifacts), its notes tell it to put longer
+    reports there, so the final message is a short summary with the artifact's link.
   - `listen`: after it finished, a background hook waits up to `MATRIX_LISTEN_TIMEOUT`
     seconds for your message in `MATRIX_LISTEN_ROOMS` (reports and questions), or for a
     Matrix reply to one of its own messages in any room, and wakes Claude with it, even

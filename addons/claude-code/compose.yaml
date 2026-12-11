@@ -12,7 +12,11 @@ services:
     environment:
       DISABLE_AUTOUPDATER: "1"
       CLAUDE_CONFIG_DIR: /home/agent/.claude
-      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1"
+      # Not CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: it also turns artifacts off
+      DISABLE_TELEMETRY: "1"
+      DISABLE_ERROR_REPORTING: "1"
+      # No browser to open in the sandbox: Claude prints the artifact link instead
+      CLAUDE_CODE_ARTIFACT_AUTO_OPEN: "0"
     volumes:
       - ../../addons/claude-code:/opt/agent-sandbox/addons/claude-code:ro
       - ${CLAUDE_CODE_ENV:-./claude-code.env}:/run/agent-sandbox/addons/claude-code.env:ro

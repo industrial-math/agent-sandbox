@@ -24,8 +24,36 @@ it reach Anthropic at all. `setup.sh` adds it unless you pick only `--addon code
   `/etc/claude-code/CLAUDE.md`, which Claude Code loads in every session. Root-owned and
   outside `~/.claude`, so it always matches the image and the active add-ons.
 - **Firewall:** the gateway reads `claude-code.env` and allowlists its `*_HOST` values:
-  `api.anthropic.com`, `claude.ai`, `console.anthropic.com`, `platform.claude.com` and
-  `downloads.claude.ai`.
+  `api.anthropic.com`, `claude.ai`, `console.anthropic.com`, `platform.claude.com`,
+  `downloads.claude.ai` and `*.frame.claudeusercontent.com` (artifacts).
+- **Telemetry:** off (`DISABLE_TELEMETRY`, `DISABLE_ERROR_REPORTING`), as is the
+  auto-updater (`DISABLE_AUTOUPDATER`). The add-on doesn't set
+  `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`, because that also turns artifacts off.
+
+## Artifacts
+
+Claude can publish reports as [artifacts](https://code.claude.com/docs/en/artifacts):
+pages on claude.ai, private to the account Claude is logged in with until you share them
+from the page header. With the [matrix](matrix.md) add-on, Claude puts its reports there
+and posts only the link to the reports room.
+
+What it takes:
+
+- **A claude.ai login** (`/login`) on a Pro, Max, Team or Enterprise plan. Sessions that
+  use an `ANTHROPIC_API_KEY` (e.g. from `sandbox.env`) can't publish. On Team and
+  Enterprise, artifacts must be on in the organisation's settings.
+- **An interactive session**, as in `claude --dangerously-skip-permissions`. In
+  `claude -p` runs artifacts are off by default.
+- **`*.frame.claudeusercontent.com` allowlisted**, which `CLAUDE_CODE_ARTIFACT_HOST` in
+  `claude-code.env` does. Claude reads an artifact from there to update it. If your
+  `claude-code.env` predates this line, add it and restart the gateway.
+
+`CLAUDE_CODE_ARTIFACT_AUTO_OPEN=0` keeps Claude Code from opening a browser in the
+sandbox on each publish. To turn artifacts off, set `CLAUDE_CODE_DISABLE_ARTIFACT=1` in
+`sandbox.env`.
+
+Whatever Claude can read, it can put in an artifact, as with any allowed host: the page
+lands in your own claude.ai account, but sharing it is up to you.
 
 ## Setup
 
