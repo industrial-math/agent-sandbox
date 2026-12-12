@@ -17,3 +17,4 @@ project and pass it with `--env-file`.
 | `CPUS` | `0` (no limit) | CPU limit; at most the host's CPU count (`nproc`). |
 | `CLAUDE_CONFIG` | volume `agent-sandbox-claude` | claude-code add-on: `~/.claude`, the shared named volume or a host folder. |
 | `CODEX_CONFIG` | `./codex` | codex add-on: `~/.codex`, a host folder or `codex-home` for a named volume. |
+| `ANTIGRAVITY_CONFIG` | volume `agent-sandbox-antigravity` | antigravity add-on: `~/.gemini`, the named volume or a host folder. |

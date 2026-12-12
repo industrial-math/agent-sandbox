@@ -21,17 +21,20 @@
 Images are rebuilt on every push to `main` and weekly (new Julia releases, base image
 fixes). Each is also tagged `<flavor>-YYYYMMDD` if you want to pin a date.
 
-## Claude Code and Codex
+## Agent CLIs (Claude Code, Codex, Antigravity)
 
 The CLIs are installed at container start, so a restart updates them:
 
 - `CLAUDE_CODE_VERSION` in `claude-code.env`: `stable` (default), `latest`, or an exact
   version.
 - `CODEX_VERSION` in `codex.env`: `latest` (default) or an exact version.
+- `ANTIGRAVITY_VERSION` in `antigravity.env`: `latest` (default) or an exact
+  `<version>-<build>`.
 
 Channels are checked at most once a day, and a failed download keeps the installed
-version. To force a check, delete `/opt/claude-code/.checked-*` or
-`/opt/codex/.checked-latest` as root in the container and restart it.
+version. To force a check, delete `/opt/claude-code/.checked-*`,
+`/opt/codex/.checked-latest` or `/opt/antigravity/.checked-latest` as root in the
+container and restart it.
 
 ## Add-on files
 

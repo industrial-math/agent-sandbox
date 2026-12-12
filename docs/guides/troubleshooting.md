@@ -41,10 +41,11 @@ printf '%s\n' ip_set ip_set_hash_net xt_set xt_mark xt_owner xt_multiport tun | 
 
 ## Agents
 
-**`claude: command not found`** (or `codex`)
+**`claude: command not found`** (or `codex`, `agy`)
 :   The add-on isn't mounted, or the start-up install failed. The agent log says which.
-    Usually `claude-code.env` / `codex.env` isn't mounted into the gateway, so
-    `downloads.claude.ai` / `registry.npmjs.org` is refused.
+    Usually `claude-code.env` / `codex.env` / `antigravity.env` isn't mounted into the
+    gateway, so `downloads.claude.ai` / `registry.npmjs.org` / Google's download hosts
+    are refused.
 
 **Codex login doesn't complete**
 :   Its browser login needs a redirect to `localhost:1455`, which a headless container

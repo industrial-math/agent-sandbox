@@ -13,6 +13,7 @@ model provider.
 |---|---|---|---|
 | [claude-code](claude-code.md) | Claude Code: CLI installed at start, `~/.claude` mounted, Anthropic hosts allowed | default, or `--addon claude-code` | `addons/claude-code/compose.yaml` (default) |
 | [codex](codex.md) | OpenAI Codex: CLI installed at start, `~/.codex` mounted, OpenAI hosts allowed, Codex's own sandbox off | `--addon codex` | `addons/codex/compose.yaml` |
+| [antigravity](antigravity.md) | Google's Antigravity CLI (`agy`) for Gemini: CLI installed at start, `~/.gemini` mounted, Google's Antigravity, Gemini and sign-in hosts allowed | `--addon antigravity` | `addons/antigravity/compose.yaml` |
 
 ## Git hosting
 

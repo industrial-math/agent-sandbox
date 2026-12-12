@@ -29,10 +29,10 @@
 #   --port N             publish/open a TCP port for dev servers (repeatable).
 #                        plain: published on 127.0.0.1:N of the host; tailscale: open on the tailnet
 #   --gpu amd|nvidia     local GPU (amd switches to the -rocm image)
-#   --addon NAME         add-on: claude-code, codex, gpu-remote, slurm, git-remote, notify,
-#                        github-app, texlive, matrix (repeatable). Its hosts are allowlisted in the
-#                        gateway automatically.
-#                        claude-code is added unless claude-code or codex is given.
+#   --addon NAME         add-on: claude-code, codex, antigravity, gpu-remote, slurm, git-remote,
+#                        notify, github-app, texlive, matrix (repeatable). Its hosts are allowlisted
+#                        in the gateway automatically.
+#                        claude-code is added unless claude-code, codex or antigravity is given.
 #   --claude-config SRC  ~/.claude of the claude-code add-on: a named volume or an absolute
 #                        host folder (default: volume agent-sandbox-claude, shared by instances)
 #   --codex-config SRC   ~/.codex of the codex add-on: an absolute host folder or a named
@@ -77,7 +77,7 @@ SANDBOX_USER=agent-sandbox
 HOST_SETUP=1
 DRY=0
 INTERACTIVE=0
-ALL_ADDONS=(claude-code codex gpu-remote slurm git-remote notify github-app texlive matrix)
+ALL_ADDONS=(claude-code codex antigravity gpu-remote slurm git-remote notify github-app texlive matrix)
 
 usage() { sed -n '2,56p' "$0" | sed 's/^# \{0,1\}//'; }
 die() { echo "ERROR: $*" >&2; exit 1; }
@@ -191,8 +191,8 @@ case "$CMD" in
             case " ${ADDONS[*]} " in *" $a "*) ;; *) echo "NOTE: '$NAME' has no $a add-on." ;; esac
         done
         case " ${kept[*]} " in
-            *" claude-code "*|*" codex "*) ;;
-            *) die "'$NAME' would have no coding agent left; add codex or claude-code first (add-addon)" ;;
+            *" claude-code "*|*" codex "*|*" antigravity "*) ;;
+            *) die "'$NAME' would have no coding agent left; add claude-code, codex or antigravity first (add-addon)" ;;
         esac
         ADDONS=("${kept[@]}") ;;
 esac
@@ -206,8 +206,8 @@ for a in "${ADDONS[@]}"; do
 done
 # A sandbox without a coding agent is rarely what you want: Claude Code by default
 case " ${ADDONS[*]} " in
-    *" claude-code "*|*" codex "*) ;;
-    *) echo "NOTE: no agent add-on given (--addon claude-code / codex); adding claude-code."
+    *" claude-code "*|*" codex "*|*" antigravity "*) ;;
+    *) echo "NOTE: no agent add-on given (--addon claude-code / codex / antigravity); adding claude-code."
        ADDONS=(claude-code "${ADDONS[@]}") ;;
 esac
 # Sorted and unique, so drop-ins and messages come in a stable order
@@ -288,6 +288,7 @@ if [ "$CMD" = show ]; then
     echo "  add-ons     ${ADDONS[*]:-(none)}"
     if has_addon claude-code; then echo "  ~/.claude   $CLAUDE_CONFIG"; fi
     if has_addon codex; then echo "  ~/.codex    $CODEX_CONFIG"; fi
+    if has_addon antigravity; then echo "  ~/.gemini   agent-sandbox-antigravity"; fi
     echo "  config      ${CONFIG_DIR/#$SB_HOME/\~}/ (gateway.env, extra.list$(for a in "${ADDONS[@]}"; do has_env "$a" && printf ', %s.env' "$a"; done))"
     echo
     echo "Same instance again (keeps the env files):"
@@ -427,6 +428,7 @@ for a in "${ADDONS[@]}"; do
     case "$a" in
         claude-code) dropins+=("$REPO/addons/claude-code/quadlet/20-claude-code.conf") ;;
         codex)      dropins+=("$REPO/addons/codex/quadlet/21-codex.conf") ;;
+        antigravity) dropins+=("$REPO/addons/antigravity/quadlet/22-antigravity.conf") ;;
         gpu-remote) dropins+=("$REPO/addons/gpu-remote/quadlet/30-gpu-remote.conf") ;;
         slurm)      dropins+=("$REPO/addons/slurm/quadlet/31-slurm.conf") ;;
         git-remote) dropins+=("$REPO/addons/git-remote/quadlet/32-git-remote.conf") ;;
@@ -545,6 +547,7 @@ addon_hint() {   # what to fill in for an add-on
     local a=$1 c=${CONFIG_DIR/#$SB_HOME/\~}
     if ssh_addon "$a"; then echo "  nano $c/$a.env   # + SSH key in $c/${a%%-*}-ssh/ (addons/$a/README.md)"
     elif [ "$a" = codex ]; then echo "  # Codex login: copy your auth.json into ${CODEX_CONFIG/#$SB_HOME/\~}/ (addons/codex/README.md)"
+    elif [ "$a" = antigravity ]; then echo "  # Gemini login, once per sandbox user: podman exec -it -u agent $NAME agy login (addons/antigravity/README.md)"
     elif [ "$a" = texlive ]; then echo "  # TeX Live, once per host, as your own user: addons/texlive/texlive.sh install (addons/texlive/README.md)"
     elif [ "$a" = github-app ]; then echo "  nano $c/github-app.env   # App ID, organization; App private key -> github-app.pem (addons/github-app/README.md)"
     elif [ "$a" = matrix ]; then echo "  nano $c/matrix.env   # homeserver, bot token, your Matrix ID, rooms (addons/matrix/README.md)"
@@ -564,6 +567,7 @@ $( for a in "${added[@]}"; do addon_hint "$a"; done )
   systemctl --user restart $NAME-gateway            # restarts $NAME too
 $( case " ${added[*]} " in *" claude-code "*) echo "  podman exec -it -u agent $NAME claude              # first time: log in" ;; esac )
 $( case " ${added[*]} " in *" codex "*) echo "  podman exec -it -u agent $NAME codex               # or: codex login --device-auth" ;; esac )
+$( case " ${added[*]} " in *" antigravity "*) echo "  podman exec -it -u agent $NAME agy                 # first time: agy login" ;; esac )
 $( [ "$CMD" = remove-addon ] && echo "The removed add-ons' env files stay in ${CONFIG_DIR/#$SB_HOME/\~}/; add-addon reuses them." )
 EOF
     exit 0
@@ -585,6 +589,7 @@ $( case "$IMAGE" in localhost/*) ;; *) echo "  podman login --authfile ~/.config
   journalctl --user -u $NAME -f                     # wait for "Network ready"
 $( has_addon claude-code && echo "  podman exec -it -u agent $NAME claude              # first time: log in" )
 $( has_addon codex && echo "  podman exec -it -u agent $NAME codex               # or: codex login --device-auth" )
+$( has_addon antigravity && echo "  podman exec -it -u agent $NAME agy                 # first time: agy login" )
 
 Your files for the agent go into $WORKSPACE.
 EOF

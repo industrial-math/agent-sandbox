@@ -20,6 +20,7 @@ The gateway always loads `base`, plus the profiles in `GATEWAY_PROFILES`, `extra
 |---|---|
 | [claude-code](../addons/claude-code.md) | `api.anthropic.com`, `claude.ai`, `console.anthropic.com`, `platform.claude.com`, `downloads.claude.ai`, `*.frame.claudeusercontent.com` |
 | [codex](../addons/codex.md) | `api.openai.com`, `auth.openai.com`, `chatgpt.com`, `registry.npmjs.org` |
+| [antigravity](../addons/antigravity.md) | `cloudcode-pa.googleapis.com`, `daily-cloudcode-pa.googleapis.com`, `cloudaicompanion.googleapis.com`, `aicode.googleapis.com`, `antigravity-unleash.goog`, `generativelanguage.googleapis.com`, `accounts.google.com`, `oauth2.googleapis.com`, `www.googleapis.com`, the CLI's update manifest host, `storage.googleapis.com` |
 | [github-app](../addons/github-app.md) | `GITHUB_APP_HOST` (GitHub Enterprise; github.com is in `base`) |
 | [git-remote](../addons/git-remote.md) | `GIT_REMOTE_HOST`, the host of `GIT_REMOTE_API_URL` |
 | [notify](../addons/notify.md) | The host of `NOTIFY_URL` |

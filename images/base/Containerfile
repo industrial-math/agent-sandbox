@@ -40,12 +40,12 @@ COPY --from=uv /uv /uvx /usr/local/bin/
 RUN uv --version
 
 # Unprivileged user. uid/gid 1000 so files in /workspace match the usual first
-# host user (Docker) or the host sandbox user via keep-id (Podman). ~/.claude and
-# ~/.codex are only mount points for the agent add-ons: agent-owned, so a new named
-# volume mounted there belongs to agent too.
+# host user (Docker) or the host sandbox user via keep-id (Podman). ~/.claude,
+# ~/.codex and ~/.gemini are only mount points for the agent add-ons: agent-owned, so
+# a new named volume mounted there belongs to agent too.
 RUN groupadd -g 1000 agent \
  && useradd -m -u 1000 -g 1000 -s /bin/zsh agent \
- && mkdir -p /workspace /commandhistory /home/agent/.claude /home/agent/.codex /home/agent/.local/bin \
+ && mkdir -p /workspace /commandhistory /home/agent/.claude /home/agent/.codex /home/agent/.gemini /home/agent/.local/bin \
  && touch /commandhistory/.zsh_history \
  && chown -R agent:agent /workspace /commandhistory /home/agent
 

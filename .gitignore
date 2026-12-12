@@ -6,6 +6,7 @@ deploy/compose/extra.list
 deploy/compose/workspace/
 deploy/compose/*-ssh/
 deploy/compose/codex/
+deploy/compose/antigravity/
 
 # Built documentation (zensical build)
 site/

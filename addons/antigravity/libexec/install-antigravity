@@ -1,0 +1,118 @@
+#!/bin/bash
+# Installs Google's Antigravity CLI (`agy`) into /opt/antigravity at container start
+# (antigravity add-on). Run by the add-on's entrypoint hook as root, before the
+# entrypoint drops to `agent`, so the result is root-owned and read-only for the agent.
+#
+# Takes the same files as Google's install.sh: the CLI's own update manifest names the
+# current release ({"version", "url", "sha512"}), and the tarball (one binary named
+# `antigravity`) comes from Google's storage.googleapis.com bucket. The tarball is
+# checked against the manifest's sha512. Downloads go through the gateway proxy (the
+# hosts come from antigravity.env).
+#
+#   ANTIGRAVITY_VERSION  "latest" (default) or an exact release <version>-<build>,
+#                        such as 1.5.25-4542227695927296 (the build is part of the
+#                        download path)
+#   ANTIGRAVITY_SHA512   sha512 of an exact release's tarball, needed when the manifest
+#                        has moved past it (hex, as `sha512sum` prints it)
+#
+# Layout (meant to be a named volume shared by all sandboxes on the host):
+#   /opt/antigravity/versions/<version>-<build>/agy
+#   /opt/antigravity/bin/agy -> ../versions/<version>-<build>/agy
+#   /opt/antigravity/.checked-latest     last time "latest" was resolved
+set -euo pipefail
+
+DIR=${ANTIGRAVITY_DIR:-/opt/antigravity}   # override only for tests
+WANT=${ANTIGRAVITY_VERSION:-latest}
+WANT_SHA=${ANTIGRAVITY_SHA512:-}
+MAX_AGE_MIN=${ANTIGRAVITY_CHECK_MINUTES:-1440}
+MANIFESTS=https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests
+BUCKET=https://storage.googleapis.com/antigravity-public/antigravity-cli
+
+[[ "$WANT" =~ ^(latest|[0-9]+\.[0-9]+\.[0-9]+-[0-9]+)$ ]] \
+    || { echo "install-antigravity: invalid ANTIGRAVITY_VERSION '$WANT' (latest or <version>-<build>)" >&2; exit 2; }
+[ -z "$WANT_SHA" ] || [[ "$WANT_SHA" =~ ^[0-9a-f]{128}$ ]] \
+    || { echo "install-antigravity: ANTIGRAVITY_SHA512 must be 128 hex digits" >&2; exit 2; }
+case "$(uname -m)" in
+    x86_64)        manifest=linux_amd64 path=linux-x64/cli_linux_x64.tar.gz ;;
+    aarch64|arm64) manifest=linux_arm64 path=linux-arm/cli_linux_arm64.tar.gz ;;
+    *) echo "install-antigravity: unsupported architecture $(uname -m)" >&2; exit 1 ;;
+esac
+
+install -d -m 0755 "$DIR" "$DIR/bin" "$DIR/versions"
+# The `agy --version` check below runs as root, which can't enter the agent's
+# ~/.gemini: it gets a home of its own, and never updates itself.
+export HOME=$DIR/.root-home AGY_CLI_DISABLE_AUTO_UPDATE=true
+install -d -m 0700 "$HOME"
+# Several sandboxes may share the volume and start at the same time
+exec 9>"$DIR/.lock"
+flock -w 300 9
+
+use() { ln -sfn "../versions/$1/agy" "$DIR/bin/agy"; }
+release() {   # release <url>: <version>-<build> from a download URL
+    sed -n 's|^https://storage\.googleapis\.com/antigravity-public/antigravity-cli/\([0-9.]*-[0-9]*\)/.*|\1|p' <<< "$1"
+}
+
+url="" sum=""
+if [ "$WANT" = latest ]; then
+    if [ -x "$DIR/bin/agy" ] && [ -n "$(find "$DIR/.checked-latest" -mmin -"$MAX_AGE_MIN" 2>/dev/null)" ]; then
+        exit 0
+    fi
+    meta=$(curl -fsSL --retry 3 "$MANIFESTS/$manifest.json") \
+        || { echo "install-antigravity: could not fetch the release manifest" >&2; exit 1; }
+    url=$(jq -r '.url // empty' <<< "$meta")
+    sum=$(jq -r '.sha512 // empty' <<< "$meta" | tr 'A-F' 'a-f')
+    ver=$(release "$url")
+    [[ "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+-[0-9]+$ ]] \
+        || { echo "install-antigravity: unexpected download URL '$url' in the manifest" >&2; exit 1; }
+else
+    ver=$WANT
+fi
+if [ -x "$DIR/versions/$ver/agy" ]; then
+    use "$ver"
+    [ "$WANT" != latest ] || touch "$DIR/.checked-latest"
+    exit 0
+fi
+
+# An exact release: its checksum comes from ANTIGRAVITY_SHA512, or from the manifest
+# while that still names this release
+if [ "$WANT" != latest ]; then
+    url=$BUCKET/$ver/$path
+    sum=$WANT_SHA
+    if [ -z "$sum" ] && meta=$(curl -fsSL --retry 3 "$MANIFESTS/$manifest.json") \
+            && [ "$(release "$(jq -r '.url // empty' <<< "$meta")")" = "$ver" ]; then
+        sum=$(jq -r '.sha512 // empty' <<< "$meta" | tr 'A-F' 'a-f')
+    fi
+    [ -n "$sum" ] || { echo "install-antigravity: no checksum for $ver; set ANTIGRAVITY_SHA512" >&2; exit 1; }
+fi
+[[ "$sum" =~ ^[0-9a-f]{128}$ ]] || { echo "install-antigravity: no sha512 for $ver" >&2; exit 1; }
+
+prev=$(readlink "$DIR/bin/agy" 2>/dev/null | sed -n 's|^\.\./versions/\([^/]*\)/agy$|\1|p' || true)
+echo "Installing the Antigravity CLI $ver ..."
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+curl -fsSL --retry 3 "$url" -o "$tmp/agy.tgz"
+have=$(sha512sum "$tmp/agy.tgz" | awk '{print $1}')
+[ "$sum" = "$have" ] || { echo "install-antigravity: checksum mismatch for $url" >&2; exit 1; }
+
+install -d -m 0755 "$tmp/x"
+tar -xzf "$tmp/agy.tgz" -C "$tmp" --no-same-owner antigravity
+[ -f "$tmp/antigravity" ] || { echo "install-antigravity: no 'antigravity' binary in $url" >&2; exit 1; }
+install -m 0755 "$tmp/antigravity" "$tmp/x/agy"
+got=$("$tmp/x/agy" --version 2>/dev/null | head -1) \
+    || { echo "install-antigravity: the downloaded binary does not run here" >&2; exit 1; }
+[[ "$got" == *"${ver%-*}"* ]] || echo "install-antigravity: expected version ${ver%-*}, binary says '$got'" >&2
+
+rm -rf "${DIR:?}/versions/$ver.new"
+mv "$tmp/x" "$DIR/versions/$ver.new"
+chmod -R u=rwX,go=rX "$DIR/versions/$ver.new"
+rm -rf "${DIR:?}/versions/$ver"
+mv "$DIR/versions/$ver.new" "$DIR/versions/$ver"
+use "$ver"
+[ "$WANT" != latest ] || touch "$DIR/.checked-latest"
+
+# Keep the two newest releases (each is a ~300 MB binary)
+mapfile -t old < <(ls -1 "$DIR/versions" | grep -v '\.new$' | sort -V | head -n -2)
+for v in "${old[@]}"; do
+    if [ "$v" != "$ver" ]; then rm -rf "${DIR:?}/versions/$v"; fi
+done
+echo "Antigravity CLI $ver ready (before: ${prev:-none})"

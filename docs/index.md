@@ -50,10 +50,11 @@ network.
   proxy, so the agent can't change the rules. Only allowlisted hosts get through; LAN,
   cloud metadata and IPv6 are blocked. Optionally all traffic leaves only through a
   Tailscale exit node. See [Gateway and network](concepts/gateway.md).
-- **The coding agent is an add-on:** [claude-code](addons/claude-code.md) and
-  [codex](addons/codex.md) install their CLI at container start and mount its config
-  folder (`~/.claude`, `~/.codex`). Use either or both; the gateway only lets the sandbox
-  reach the providers of the agents it runs.
+- **The coding agent is an add-on:** [claude-code](addons/claude-code.md),
+  [codex](addons/codex.md) and [antigravity](addons/antigravity.md) (Gemini) install their
+  CLI at container start and mount its config folder (`~/.claude`, `~/.codex`,
+  `~/.gemini`). Use any of them; the gateway only lets the sandbox reach the providers of
+  the agents it runs.
 - **More add-ons** for local GPUs, for running jobs on a remote GPU server or a Slurm
   cluster through restricted SSH gateways, for GitHub (as a GitHub App) or another Git
   hosting account, and for push notifications. Enabling one allowlists its hosts. See

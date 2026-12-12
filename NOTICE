@@ -19,14 +19,15 @@ keeps its own license, for example:
     uv (MIT or Apache-2.0), Tailscale (BSD-3-Clause), ROCm (various).
     Sources are available from their upstream projects.
 
-Claude Code and Codex
----------------------
-Neither Claude Code nor the OpenAI Codex CLI is included in the images. The
-claude-code and codex add-ons download them when a container starts. Claude
-Code is subject to Anthropic's terms (https://www.anthropic.com/legal), Codex
-to its license (Apache-2.0, https://github.com/openai/codex) and OpenAI's
-terms. Both providers' APIs and logins are used under the terms of your own
-account.
+Claude Code, Codex and the Antigravity CLI
+------------------------------------------
+Neither Claude Code, the OpenAI Codex CLI nor Google's Antigravity CLI is
+included in the images. The claude-code, codex and antigravity add-ons download
+them when a container starts. Claude Code is subject to Anthropic's terms
+(https://www.anthropic.com/legal), Codex to its license (Apache-2.0,
+https://github.com/openai/codex) and OpenAI's terms, the Antigravity CLI to
+Google's terms (https://antigravity.google/terms). The providers' APIs and
+logins are used under the terms of your own account.
 
 Design
 ------
