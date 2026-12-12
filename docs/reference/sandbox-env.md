@@ -14,7 +14,8 @@ secrets here. Quadlet: `~agent-sandbox/.config/agent-sandbox/<name>/sandbox.env`
 | `KEEP_GROUPS` | | `1` keeps the host user's supplementary groups (set by the AMD GPU drop-in for `video`/`render`). |
 
 Any other variable you add is passed to the agent as is. The agent CLI versions are not
-here: `CLAUDE_CODE_VERSION` is in `claude-code.env`, `CODEX_VERSION` in `codex.env`.
+here: `CLAUDE_CODE_VERSION` is in `claude-code.env`, `CODEX_VERSION` in `codex.env`,
+`ANTIGRAVITY_VERSION` in `antigravity.env`.
 
 Set elsewhere, not by this file: `HTTP_PROXY`/`HTTPS_PROXY` (the gateway proxy, in the
 image), and in the units / Compose file `NODE_OPTIONS=--max-old-space-size=4096` and git's

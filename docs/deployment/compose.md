@@ -24,6 +24,7 @@ Files given with `-f` on the command line replace `COMPOSE_FILE` instead of addi
 |---|---|
 | `../../addons/claude-code/compose.yaml` | Claude Code (CLI + `~/.claude`), in the default `COMPOSE_FILE` |
 | `../../addons/codex/compose.yaml` | OpenAI Codex (CLI + `~/.codex`) |
+| `../../addons/antigravity/compose.yaml` | Google's Antigravity CLI for Gemini (`agy` + `~/.gemini`) |
 | `compose.podman.yaml` | Rootless Podman: maps your user to `agent` (uid 1000) |
 | `compose.tailscale.yaml` | Egress only via a [Tailscale exit node](tailscale.md) |
 | `../../addons/gpu-local/compose.gpu-amd.yaml` | Local AMD GPU (`FLAVOR=full-rocm`) |

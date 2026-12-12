@@ -1,0 +1,29 @@
+# antigravity add-on (Google's Antigravity CLI, `agy`, for Gemini):
+#   cp ../../addons/antigravity/antigravity.env.example antigravity.env
+#   docker compose -f compose.yaml -f ../../addons/antigravity/compose.yaml up -d
+# Paths are relative to deploy/compose (the first compose file's folder).
+# antigravity.env must be readable by uid 1000 inside the agent: your user with
+# compose.podman.yaml, otherwise chown 1000 it.
+services:
+  gateway:
+    volumes:
+      # allowlists Google's Antigravity, Gemini and sign-in hosts
+      - ${ANTIGRAVITY_ENV:-./antigravity.env}:/etc/agent-sandbox/addons/antigravity.env:ro
+  agent:
+    environment:
+      # Updates come from the entrypoint (ANTIGRAVITY_VERSION), not from agy itself
+      AGY_CLI_DISABLE_AUTO_UPDATE: "true"
+      # Sign-in prints a URL instead of opening a browser in the sandbox
+      NO_BROWSER: "true"
+    volumes:
+      - ../../addons/antigravity:/opt/agent-sandbox/addons/antigravity:ro
+      - ${ANTIGRAVITY_ENV:-./antigravity.env}:/run/agent-sandbox/addons/antigravity.env:ro
+      # Login, settings, rules and conversations: a named volume (default) or a host
+      # folder (ANTIGRAVITY_CONFIG in .env)
+      - ${ANTIGRAVITY_CONFIG:-antigravity-home}:/home/agent/.gemini
+      # The CLI, installed by the entrypoint (root-owned, read-only for the agent)
+      - antigravity-cli:/opt/antigravity
+
+volumes:
+  antigravity-home: { name: agent-sandbox-antigravity }
+  antigravity-cli:  { name: agent-sandbox-antigravity-cli }

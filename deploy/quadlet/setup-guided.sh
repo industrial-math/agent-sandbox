@@ -279,6 +279,7 @@ g_step_addons() {
             case "$a" in
                 claude-code) items+=("$a" "Claude Code (coding agent)" "$on") ;;
                 codex)       items+=("$a" "OpenAI Codex (coding agent)" "$on") ;;
+                antigravity) items+=("$a" "Google Antigravity CLI for Gemini (coding agent)" "$on") ;;
                 github-app)  items+=("$a" "GitHub access as a GitHub App" "$on") ;;
                 git-remote)  items+=("$a" "Push, pull and API for one Git hosting account" "$on") ;;
                 notify)      items+=("$a" "Push notifications when the agent needs you" "$on") ;;
@@ -291,9 +292,9 @@ g_step_addons() {
         done
         ui_checklist "Add-ons (Space toggles). Their hosts are allowlisted in the gateway automatically." "${items[@]}" || return 1
         case " ${REPLY_LIST[*]} " in
-            *" claude-code "*|*" codex "*) ADDONS=("${REPLY_LIST[@]}"); return 0 ;;
+            *" claude-code "*|*" codex "*|*" antigravity "*) ADDONS=("${REPLY_LIST[@]}"); return 0 ;;
         esac
-        ui_note "Pick at least one coding agent: claude-code or codex."
+        ui_note "Pick at least one coding agent: claude-code, codex or antigravity."
     done
 }
 g_step_claude_config() {

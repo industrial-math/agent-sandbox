@@ -38,7 +38,8 @@ GLMakie):
 
 Claude Code is included by default. Codex is one option away
 (`--addon codex` with Quadlet, one more Compose file). Both can run in the same sandbox.
-See [claude-code](../addons/claude-code.md) and [codex](../addons/codex.md).
+See [claude-code](../addons/claude-code.md) and [codex](../addons/codex.md). For Gemini,
+add Google's Antigravity CLI the same way: [antigravity](../addons/antigravity.md).
 
 ## Before you start
 

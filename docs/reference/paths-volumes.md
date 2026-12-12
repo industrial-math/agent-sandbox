@@ -23,6 +23,8 @@ All named volumes have fixed names and are shared by every instance on the machi
 | `agent-sandbox-claude` | `/home/agent/.claude` | Claude login, settings, memory (claude-code) |
 | `agent-sandbox-claude-cli` | `/opt/claude-code` | Claude Code binaries, root-owned (claude-code) |
 | `agent-sandbox-codex-cli` | `/opt/codex` | Codex binaries, root-owned (codex) |
+| `agent-sandbox-antigravity` | `/home/agent/.gemini` | Antigravity login, settings, rules, conversations (antigravity) |
+| `agent-sandbox-antigravity-cli` | `/opt/antigravity` | Antigravity CLI binaries, root-owned (antigravity) |
 | `agent-sandbox-history` | `/commandhistory` | Shell history |
 | `agent-sandbox-cache` | `/home/agent/.cache` | uv, npm, Playwright caches |
 | `agent-sandbox-npm` | `/home/agent/.npm` | npm (node, full) |

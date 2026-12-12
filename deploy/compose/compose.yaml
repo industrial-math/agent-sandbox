@@ -6,7 +6,7 @@
 #   docker compose -f compose.yaml -f ../../addons/claude-code/compose.yaml up -d
 #   docker compose exec -u agent agent claude
 #
-# No coding agent is included by default: add the claude-code and/or codex add-on.
+# No coding agent is included by default: add the claude-code, codex and/or antigravity add-on.
 # COMPOSE_FILE in .env saves typing the -f list.
 #
 # One Compose project = one sandbox. For several projects, use one copy of .env per
@@ -15,6 +15,7 @@
 # Overlays (add with -f, paths relative to this folder):
 #   ../../addons/claude-code/compose.yaml           Claude Code (CLI + ~/.claude)
 #   ../../addons/codex/compose.yaml                 OpenAI Codex (CLI + ~/.codex)
+#   ../../addons/antigravity/compose.yaml           Google Antigravity CLI for Gemini (agy + ~/.gemini)
 #   compose.tailscale.yaml                          egress only via a Tailscale exit node
 #   compose.podman.yaml                             rootless Podman (keep-id user mapping)
 #   ../../addons/gpu-local/compose.gpu-amd.yaml     local AMD GPU   (FLAVOR=full-rocm)

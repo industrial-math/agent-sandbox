@@ -38,8 +38,9 @@ Python.
 | final step | `images/final` | Proxy settings, environment notes for the agent (last step of every image) |
 | gateway | `gateway` | Firewall, proxy, allowlists (`gateway/lists/*.list`) |
 
-No coding agent is part of any image: the [claude-code](../addons/claude-code.md) and
-[codex](../addons/codex.md) add-ons install them at container start.
+No coding agent is part of any image: the [claude-code](../addons/claude-code.md),
+[codex](../addons/codex.md) and [antigravity](../addons/antigravity.md) add-ons install
+them at container start.
 
 ## Environment notes for the agent
 
@@ -51,6 +52,8 @@ the agent is told exactly which tools it has. The file is root-owned.
   `/etc/claude-code/CLAUDE.md`, loaded in every session.
 - The codex add-on hands it to Codex as `developer_instructions` in
   `/etc/codex/config.toml`.
+- The antigravity add-on links it as `~/.gemini/AGENTS.md`, a global rules file of the
+  Antigravity CLI (unless you keep your own file there).
 
 A project's own `CLAUDE.md` / `AGENTS.md` adds to these notes and wins where they
 conflict.

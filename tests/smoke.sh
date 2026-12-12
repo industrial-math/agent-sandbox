@@ -6,8 +6,11 @@
 #   TAG_SUFFIX=-amd64 GATEWAY_TAG=latest    tag overrides (CI)
 #   SMOKE_CODEX=1                           also the codex add-on (default: only for minimal;
 #                                           it downloads ~170 MB)
+#   SMOKE_ANTIGRAVITY=1                     also the antigravity add-on (default: off; it
+#                                           downloads ~300 MB)
 #
-# Always with the claude-code add-on. Without codex, OpenAI must be unreachable.
+# Always with the claude-code add-on. Without codex, OpenAI must be unreachable; without
+# antigravity, the Gemini API must be.
 # Also with the github-app add-on and a throwaway key: GitHub refuses its tokens, but
 # the answer proves the gateway's broker runs, signs and reaches GitHub, and that the
 # key stays out of the agent.
@@ -22,6 +25,7 @@ WORKSPACE=$(mktemp -d)
 chmod 777 "$WORKSPACE"
 export SANDBOX_NAME=smoke FLAVOR="$FLAVOR$TAG_SUFFIX" REGISTRY GATEWAY_TAG="${GATEWAY_TAG:-latest}" WORKSPACE PORT_1=3999 PORTS=3999 CPUS=1 MEMORY=4g   # limits that fit any runner
 SMOKE_CODEX=${SMOKE_CODEX:-$([ "$FLAVOR" = minimal ] && echo 1 || echo 0)}
+SMOKE_ANTIGRAVITY=${SMOKE_ANTIGRAVITY:-0}
 cp gateway.env.example gateway.env; cp sandbox.env.example sandbox.env; : > extra.list
 cp ../../addons/claude-code/claude-code.env.example claude-code.env
 openssl genrsa -out github-app.pem 2048 2>/dev/null
@@ -32,12 +36,16 @@ if [ "$SMOKE_CODEX" = 1 ]; then
     CODEX_CONFIG=$(mktemp -d); chmod 777 "$CODEX_CONFIG"; export CODEX_CONFIG
     files+=(-f ../../addons/codex/compose.yaml)
 fi
+if [ "$SMOKE_ANTIGRAVITY" = 1 ]; then
+    cp ../../addons/antigravity/antigravity.env.example antigravity.env
+    files+=(-f ../../addons/antigravity/compose.yaml)
+fi
 # Add-on files are read as agent (uid 1000) inside
 chmod 644 ./*.env github-app.pem   # throwaway key; a real one stays mode 600/400
 chmod -R a+rX ../../addons
 dc() { docker compose -p smoke "${files[@]}" "$@"; }
 show_logs() { echo "--- compose ps"; dc ps -a || true; echo "--- compose logs"; dc logs --no-color | tail -"${1:-50}" || true; }
-cleanup() { dc down -v >/dev/null 2>&1 || true; rm -f gateway.env sandbox.env extra.list claude-code.env codex.env github-app.env github-app.pem; }
+cleanup() { dc down -v >/dev/null 2>&1 || true; rm -f gateway.env sandbox.env extra.list claude-code.env codex.env antigravity.env github-app.env github-app.pem; }
 trap cleanup EXIT
 
 if ! dc up -d; then
@@ -77,6 +85,15 @@ if [ "$SMOKE_CODEX" = 1 ]; then
     check "~/.codex writable"            ok      touch /home/agent/.codex/.smoke
 else
     check "OpenAI without codex add-on"  blocked curl -sf -o /dev/null --max-time 15 https://api.openai.com
+fi
+if [ "$SMOKE_ANTIGRAVITY" = 1 ]; then
+    check "agy CLI (add-on)"             ok      agy --version
+    check "agy CLI not replaceable"      blocked test -w /opt/antigravity/bin
+    check "Gemini backend via proxy"     ok      curl -s -o /dev/null --max-time 15 https://cloudcode-pa.googleapis.com
+    check "~/.gemini writable"           ok      touch /home/agent/.gemini/.smoke
+    check "notes as ~/.gemini/AGENTS.md" ok      grep -q '^## Antigravity CLI' /home/agent/.gemini/AGENTS.md
+else
+    check "Gemini without antigravity"   blocked curl -sf -o /dev/null --max-time 15 https://generativelanguage.googleapis.com
 fi
 # Every image: Python (uv) from the base
 check "python3 + venv"               ok      sh -c 'python3 -m venv /tmp/smoke-venv && /tmp/smoke-venv/bin/python -c "import sys"'

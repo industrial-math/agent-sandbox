@@ -8,7 +8,7 @@
 | **Network** | The rules live in the [gateway](gateway.md); the agent has no network capabilities. Secrets for the gateway (Tailscale auth key, GitHub App key) are only in the gateway. |
 | **Privileges** | No sudo, `no-new-privileges`, all capabilities dropped (the entrypoint keeps SETUID/SETGID only to switch to `agent`). |
 | **Resources** | Memory, CPU and process limits per container, so a runaway test can't freeze the machine. |
-| **Agent CLIs** | Installed at container start by the [claude-code](../addons/claude-code.md) and [codex](../addons/codex.md) add-ons, as root before the switch to `agent`, into root-owned volumes. The agent can run but not replace them; their own updaters are off. |
+| **Agent CLIs** | Installed at container start by the [claude-code](../addons/claude-code.md), [codex](../addons/codex.md) and [antigravity](../addons/antigravity.md) add-ons, as root before the switch to `agent`, into root-owned volumes. The agent can run but not replace them; their own updaters are off. |
 | **Persistence** | Named volumes for logins, caches and history, see [Paths and volumes](../reference/paths-volumes.md). |
 
 ## Known limits
