@@ -1,0 +1,10 @@
+# orchestrator add-on (shared orchestration state + the agents MCP server):
+#   docker compose -f compose.yaml -f ../../addons/claude-code/compose.yaml \
+#       -f ../../addons/orchestrator/compose.yaml up -d
+# Paths are relative to deploy/compose (the first compose file's folder). No env file
+# and no gateway hosts. It registers the MCP server with the coding-agent add-ons used
+# with it (claude-code, codex, antigravity).
+services:
+  agent:
+    volumes:
+      - ../../addons/orchestrator:/opt/agent-sandbox/addons/orchestrator:ro

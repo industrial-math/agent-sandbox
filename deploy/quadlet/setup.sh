@@ -30,8 +30,8 @@
 #                        plain: published on 127.0.0.1:N of the host; tailscale: open on the tailnet
 #   --gpu amd|nvidia     local GPU (amd switches to the -rocm image)
 #   --addon NAME         add-on: claude-code, codex, antigravity, gpu-remote, slurm, git-remote,
-#                        notify, github-app, texlive, matrix (repeatable). Its hosts are allowlisted
-#                        in the gateway automatically.
+#                        notify, github-app, texlive, matrix, orchestrator (repeatable). Its hosts
+#                        are allowlisted in the gateway automatically.
 #                        claude-code is added unless claude-code, codex or antigravity is given.
 #   --claude-config SRC  ~/.claude of the claude-code add-on: a named volume or an absolute
 #                        host folder (default: volume agent-sandbox-claude, shared by instances)
@@ -77,7 +77,7 @@ SANDBOX_USER=agent-sandbox
 HOST_SETUP=1
 DRY=0
 INTERACTIVE=0
-ALL_ADDONS=(claude-code codex antigravity gpu-remote slurm git-remote notify github-app texlive matrix)
+ALL_ADDONS=(claude-code codex antigravity gpu-remote slurm git-remote notify github-app texlive matrix orchestrator)
 
 usage() { sed -n '2,56p' "$0" | sed 's/^# \{0,1\}//'; }
 die() { echo "ERROR: $*" >&2; exit 1; }
@@ -436,6 +436,7 @@ for a in "${ADDONS[@]}"; do
         github-app) dropins+=("$REPO/addons/github-app/quadlet/34-github-app.conf") ;;
         texlive)    dropins+=("$REPO/addons/texlive/quadlet/35-texlive.conf") ;;
         matrix)     dropins+=("$REPO/addons/matrix/quadlet/36-matrix.conf") ;;
+        orchestrator) dropins+=("$REPO/addons/orchestrator/quadlet/37-orchestrator.conf") ;;
     esac
     # The add-on's client (bin/: on PATH), helpers its hooks run as root (libexec/),
     # claude.md and start-up hooks, mounted read-only into the agent
@@ -451,7 +452,7 @@ for a in "${ADDONS[@]}"; do
         make_dir "$ADDON_DIR/$a/entrypoint.d"
         for f in "$REPO/addons/$a/entrypoint.d/"*.sh; do install_file 644 "$f" "$ADDON_DIR/$a/entrypoint.d/$(basename "$f")"; done
     fi
-    # Add-ons without settings (texlive) have no env file
+    # Add-ons without settings (texlive, orchestrator) have no env file
     has_env "$a" || continue
     env=$CONFIG_DIR/$a.env
     if exists "$env"; then echo "   keeping $env"; else install_file 600 "$REPO/addons/$a/$a.env.example" "$env"; fi
@@ -475,7 +476,7 @@ done
 if [ ${#ADDONS[@]} -gt 0 ]; then
     make_dir "$UNIT_DIR/$NAME-gateway.container.d"
     for a in "${ADDONS[@]}"; do
-        # No settings, no hosts to allowlist (texlive)
+        # No settings, no hosts to allowlist (texlive, orchestrator)
         has_env "$a" || continue
         render "$HERE/addon-gateway.conf" "$TMP/50-addon-$a.conf"
         sed -i "s/@ADDON@/$a/g" "$TMP/50-addon-$a.conf"
@@ -551,6 +552,7 @@ addon_hint() {   # what to fill in for an add-on
     elif [ "$a" = texlive ]; then echo "  # TeX Live, once per host, as your own user: addons/texlive/texlive.sh install (addons/texlive/README.md)"
     elif [ "$a" = github-app ]; then echo "  nano $c/github-app.env   # App ID, organization; App private key -> github-app.pem (addons/github-app/README.md)"
     elif [ "$a" = matrix ]; then echo "  nano $c/matrix.env   # homeserver, bot token, your Matrix ID, rooms (addons/matrix/README.md)"
+    elif [ "$a" = orchestrator ]; then echo "  # In each project: podman exec -it -u agent $NAME agents init (addons/orchestrator/README.md)"
     elif [ "$a" != claude-code ]; then echo "  nano $c/$a.env   # host, token (addons/$a/README.md)"; fi
 }
 

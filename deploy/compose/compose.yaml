@@ -16,6 +16,7 @@
 #   ../../addons/claude-code/compose.yaml           Claude Code (CLI + ~/.claude)
 #   ../../addons/codex/compose.yaml                 OpenAI Codex (CLI + ~/.codex)
 #   ../../addons/antigravity/compose.yaml           Google Antigravity CLI for Gemini (agy + ~/.gemini)
+#   ../../addons/orchestrator/compose.yaml          shared orchestration state + agents MCP server
 #   compose.tailscale.yaml                          egress only via a Tailscale exit node
 #   compose.podman.yaml                             rootless Podman (keep-id user mapping)
 #   ../../addons/gpu-local/compose.gpu-amd.yaml     local AMD GPU   (FLAVOR=full-rocm)

@@ -19,7 +19,9 @@ network.
   cloud metadata and IPv6 are blocked. Optionally all traffic leaves only through a
   Tailscale exit node.
 - **The coding agent is an add-on:** Claude Code, Codex and the Antigravity CLI (Gemini)
-  are installed at container start, any of them. More add-ons for GitHub (as a GitHub App) or another Git host,
+  are installed at container start, any of them. The orchestrator add-on gives them one
+  shared task, decision and handoff state behind an MCP server, so any of them can
+  orchestrate the others. More add-ons for GitHub (as a GitHub App) or another Git host,
   push notifications, local GPUs, a remote GPU server, Slurm clusters and LaTeX
   (a shared TeX Live).
 - **Runs on** rootless Podman with Quadlet (systemd user services, recommended on Linux)
@@ -80,7 +82,7 @@ Details: [Quick start with Compose](https://www.industrial-mathematics.org/agent
 | [Getting started](https://www.industrial-mathematics.org/agent-sandbox/getting-started/) | Choosing a deployment, an image and a coding agent |
 | [Concepts](https://www.industrial-mathematics.org/agent-sandbox/concepts/) | Images and layers, the gateway, add-ons, what's isolated |
 | [Deployment](https://www.industrial-mathematics.org/agent-sandbox/deployment/) | Quadlet, Compose, Tailscale exit node, updates |
-| [Add-ons](https://www.industrial-mathematics.org/agent-sandbox/addons/) | claude-code, codex, antigravity, github-app, git-remote, notify, matrix, gpu-local, gpu-remote, slurm, texlive |
+| [Add-ons](https://www.industrial-mathematics.org/agent-sandbox/addons/) | claude-code, codex, antigravity, orchestrator, github-app, git-remote, notify, matrix, gpu-local, gpu-remote, slurm, texlive |
 | [Reference](https://www.industrial-mathematics.org/agent-sandbox/reference/) | `setup.sh`, `build.sh`, env files, allowlists, paths and volumes |
 | [Troubleshooting](https://www.industrial-mathematics.org/agent-sandbox/guides/troubleshooting/) | Common errors and their fixes |
 

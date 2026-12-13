@@ -1,0 +1,1047 @@
+#!/usr/bin/env -S python3 -I
+"""agents: tool-neutral orchestration state, worker dispatch and an MCP server.
+
+Every orchestrator (Claude Code, Codex, the Antigravity CLI, or whatever comes next)
+reads and writes the same plain files in the project, so any model can take over:
+
+    .agents/state/tasks.json     tasks: id, title, status, owner, next step, notes
+    .agents/state/tasks.md       the same, rendered for reading (generated)
+    .agents/state/decisions.md   decisions, append-only
+    .agents/state/handoff.md     what the current orchestrator leaves for the next one
+    .agents/runs/<id>.json|.md   one dispatched worker run: metadata and its output
+    .agents/config.json          model aliases and backend commands (optional)
+
+Commands:
+    agents init                          create .agents/, AGENTS.md, CLAUDE.md/GEMINI.md links
+    agents brief                         everything a new orchestrator needs, in one text
+    agents prompt                        the prompt that makes a CLI take over orchestration
+    agents tasks [-s STATUS]             list tasks
+    agents task add TITLE [-d TEXT] [-n NEXT] [--model M] [--after ID...]
+    agents task show ID
+    agents task set ID [-s STATUS] [-o OWNER] [-n NEXT] [-m NOTE] [--model M]
+    agents decide TITLE [TEXT|-]         record a decision
+    agents decisions [-n N]              the latest decisions
+    agents handoff [show | write [TEXT|-]]
+    agents run MODEL [-t ID] [-p PROMPT|-] [--bg]
+                                         run a worker: claude[:model], codex[:model],
+                                         gemini[:model] (agy) or an alias from config.json
+    agents runs [-t ID]                  list runs
+    agents run-show RUN [--tail N]       a run's status and output
+    agents mcp                           the MCP server (stdio), for every CLI
+    agents register [claude] [codex] [agy] [--codex-config FILE]
+                                         add the MCP server to those CLIs' configs
+
+The project is AGENTS_PROJECT, else the nearest folder above the current one that has
+.agents/, else the git top level, else the current folder.
+"""
+import argparse
+import contextlib
+import datetime as dt
+import fcntl
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+
+VERSION = "1.0.0"
+STATUSES = ("todo", "in_progress", "blocked", "review", "done", "cancelled")
+OPEN = ("todo", "in_progress", "blocked", "review")
+SERVER_NAME = "agents"
+
+# How each backend runs one prompt non-interactively. "{prompt}" in the command is
+# replaced by the prompt; without it, the prompt goes to stdin. model_args are added
+# when a model is given. .agents/config.json "backends" can override or add entries.
+BACKENDS = {
+    "claude": {"command": ["claude", "-p", "--dangerously-skip-permissions"],
+               "model_args": ["--model", "{model}"]},
+    "codex":  {"command": ["codex", "exec", "--skip-git-repo-check", "-"],
+               "model_args": ["-m", "{model}"]},
+    "agy":    {"command": ["agy", "-p", "{prompt}", "--dangerously-skip-permissions"],
+               "model_args": ["--model", "{model}"]},
+}
+BACKEND_ALIASES = {"gemini": "agy", "antigravity": "agy", "gpt": "codex", "openai": "codex",
+                   "anthropic": "claude"}
+
+DEFAULT_CONFIG = {
+    "_comment": ("Aliases name a backend and model as backend[:model] (backends: claude, "
+                 "codex, agy/gemini). The orchestrator routes work to them with dispatch. "
+                 "Keep the expensive model for planning and review, the cheap ones for the rest."),
+    "aliases": {
+        "worker": "codex",
+        "cheap": "claude:haiku",
+        "planner": "claude:opus",
+        "reviewer": "claude:opus",
+    },
+    "backends": {},
+}
+
+AGENTS_MD = """\
+# Project instructions
+
+This file is the one set of instructions for every coding agent in this project.
+CLAUDE.md and GEMINI.md are links to it; edit only this file.
+
+## Project
+
+<!-- What this project is, how to build and test it, conventions. -->
+
+## Orchestration
+
+State lives in files, not in any agent's memory: `.agents/state/` (tasks, decisions,
+handoff) and `.agents/runs/` (worker output). Read and change it through the `agents`
+MCP server (or the `agents` command), so that any model can take over at any time.
+
+- Start a session as orchestrator with `get_briefing`; end it with `write_handoff`.
+- Route work, don't do it: create tasks, `dispatch` them to the aliases in
+  `.agents/config.json`, check the runs, review, mark tasks done.
+- Record every decision that a later orchestrator must not undo with `add_decision`.
+- Your own memory or notes system is a cache. If it disagrees with `.agents/state/`,
+  the files win.
+"""
+
+ORCH_PROMPT = """\
+You are taking over as orchestrator of this project. The orchestration state is in \
+.agents/ and shared by every model; your own memory is not the source of truth.
+1. Call the `get_briefing` tool of the `agents` MCP server (or run `agents brief`) and read it.
+2. Continue from the handoff and the open tasks. Route implementation work to workers \
+with `dispatch` (aliases in .agents/config.json) instead of doing it yourself; check \
+runs with `get_run`, review the result, then `update_task`.
+3. Record decisions with `add_decision`.
+4. Before you stop, call `write_handoff` with where things stand and what comes next."""
+
+WORKER_PROMPT = """\
+You are a worker agent in {project}. Do this task, completely, in this repository.
+
+Task {id}: {title}
+{body}
+Rules: the project's instructions are in AGENTS.md. Don't change task status or \
+.agents/state/ yourself; the orchestrator reviews your work. If you're blocked, say \
+why and stop. End your reply with a short report: what you did, the files you \
+changed, how you checked it, and open questions."""
+
+
+def now():
+    return dt.datetime.now(dt.timezone.utc).astimezone().isoformat(timespec="seconds")
+
+
+def die(msg, code=1):
+    print(f"agents: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+class AgentsError(Exception):
+    pass
+
+
+# ---------------------------------------------------------------------------
+# Project and files
+# ---------------------------------------------------------------------------
+def find_project(start=None):
+    env = os.environ.get("AGENTS_PROJECT")
+    if env:
+        return os.path.abspath(env)
+    cur = os.path.abspath(start or os.getcwd())
+    d = cur
+    while True:
+        if os.path.isdir(os.path.join(d, ".agents", "state")):
+            return d
+        parent = os.path.dirname(d)
+        if parent == d:
+            break
+        d = parent
+    try:
+        top = subprocess.run(["git", "-C", cur, "rev-parse", "--show-toplevel"],
+                             capture_output=True, text=True, timeout=10)
+        if top.returncode == 0 and top.stdout.strip():
+            return top.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return cur
+
+
+def atomic_write(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".tmp-")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+        if os.path.exists(path):
+            os.chmod(tmp, os.stat(path).st_mode & 0o7777)
+        else:
+            os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
+class Store:
+    def __init__(self, project):
+        self.project = project
+        self.dir = os.path.join(project, ".agents")
+        self.state = os.path.join(self.dir, "state")
+        self.runs = os.path.join(self.dir, "runs")
+        self.tasks_json = os.path.join(self.state, "tasks.json")
+        self.tasks_md = os.path.join(self.state, "tasks.md")
+        self.decisions = os.path.join(self.state, "decisions.md")
+        self.handoff = os.path.join(self.state, "handoff.md")
+        self.config_file = os.path.join(self.dir, "config.json")
+
+    # -- setup ---------------------------------------------------------------
+    def ensure(self):
+        """Creates the state folder on first use (no instruction files)."""
+        os.makedirs(self.state, exist_ok=True)
+        os.makedirs(self.runs, exist_ok=True)
+        if not os.path.exists(self.tasks_json):
+            with self.lock():
+                if not os.path.exists(self.tasks_json):
+                    self._save_tasks({"version": 1, "next_id": 1, "tasks": []})
+        if not os.path.exists(self.decisions):
+            atomic_write(self.decisions, "# Decisions\n\nAppend-only. Newest last.\n")
+        if not os.path.exists(self.handoff):
+            atomic_write(self.handoff, "# Handoff\n\nNo orchestrator has written a handoff yet.\n")
+        gi = os.path.join(self.dir, ".gitignore")
+        if not os.path.exists(gi):
+            atomic_write(gi, "# Worker output can be large; state/ and config.json are meant to be committed\nruns/\nstate/.lock\n")
+
+    @contextlib.contextmanager
+    def lock(self):
+        os.makedirs(self.state, exist_ok=True)
+        with open(os.path.join(self.state, ".lock"), "a") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(f, fcntl.LOCK_UN)
+
+    def config(self):
+        cfg = {"aliases": dict(DEFAULT_CONFIG["aliases"]), "backends": {}}
+        if os.path.exists(self.config_file):
+            try:
+                with open(self.config_file) as f:
+                    user = json.load(f)
+            except (OSError, ValueError) as e:
+                raise AgentsError(f"{self.config_file}: {e}")
+            cfg["aliases"].update(user.get("aliases") or {})
+            cfg["backends"].update(user.get("backends") or {})
+        return cfg
+
+    # -- tasks ---------------------------------------------------------------
+    def _load_tasks(self):
+        try:
+            with open(self.tasks_json) as f:
+                data = json.load(f)
+        except FileNotFoundError:
+            return {"version": 1, "next_id": 1, "tasks": []}
+        except ValueError as e:
+            raise AgentsError(f"{self.tasks_json} is not valid JSON: {e}")
+        data.setdefault("tasks", [])
+        data.setdefault("next_id", 1 + max((int(t["id"][1:]) for t in data["tasks"]
+                                            if re.fullmatch(r"T\d+", t.get("id", ""))), default=0))
+        return data
+
+    def _save_tasks(self, data):
+        atomic_write(self.tasks_json, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+        atomic_write(self.tasks_md, render_tasks_md(data["tasks"]))
+
+    def tasks(self, status=None, owner=None):
+        out = self._load_tasks()["tasks"]
+        if status:
+            want = set(OPEN) if status == "open" else {status}
+            out = [t for t in out if t.get("status") in want]
+        if owner:
+            out = [t for t in out if t.get("owner") == owner]
+        return out
+
+    def task(self, tid):
+        for t in self._load_tasks()["tasks"]:
+            if t["id"] == norm_id(tid):
+                return t
+        raise AgentsError(f"no task {tid}")
+
+    def add_task(self, title, description="", next_step="", model="", depends_on=None, by=""):
+        if not title.strip():
+            raise AgentsError("a task needs a title")
+        self.ensure()
+        with self.lock():
+            data = self._load_tasks()
+            deps = [norm_id(d) for d in depends_on or []]
+            known = {t["id"] for t in data["tasks"]}
+            missing = [d for d in deps if d not in known]
+            if missing:
+                raise AgentsError(f"unknown task(s) in depends_on: {', '.join(missing)}")
+            t = {"id": f"T{data['next_id']}", "title": title.strip(), "status": "todo",
+                 "owner": "", "model": model, "description": description, "next_step": next_step,
+                 "depends_on": deps, "notes": [], "runs": [], "created": now(), "updated": now(),
+                 "created_by": by}
+            data["next_id"] += 1
+            data["tasks"].append(t)
+            self._save_tasks(data)
+            return t
+
+    def update_task(self, tid, by="", note=None, **fields):
+        self.ensure()
+        with self.lock():
+            data = self._load_tasks()
+            for t in data["tasks"]:
+                if t["id"] == norm_id(tid):
+                    break
+            else:
+                raise AgentsError(f"no task {tid}")
+            for k, v in fields.items():
+                if v is None:
+                    continue
+                if k == "status" and v not in STATUSES:
+                    raise AgentsError(f"status must be one of {', '.join(STATUSES)}")
+                if k == "run":
+                    t.setdefault("runs", []).append(v)
+                    continue
+                if k == "depends_on":
+                    v = [norm_id(d) for d in v]
+                t[k] = v
+            if note:
+                t.setdefault("notes", []).append({"at": now(), "by": by, "text": note})
+            t["updated"] = now()
+            self._save_tasks(data)
+            return t
+
+    # -- decisions and handoff ----------------------------------------------
+    def decisions_list(self):
+        try:
+            with open(self.decisions) as f:
+                text = f.read()
+        except FileNotFoundError:
+            return []
+        parts = re.split(r"^(?=## D\d+ )", text, flags=re.M)
+        return [p.strip() for p in parts if p.startswith("## D")]
+
+    def add_decision(self, title, body="", by=""):
+        if not title.strip():
+            raise AgentsError("a decision needs a title")
+        self.ensure()
+        with self.lock():
+            with open(self.decisions) as f:
+                ids = [int(m) for m in re.findall(r"^## D(\d+) ", f.read(), flags=re.M)]
+            did = f"D{max(ids, default=0) + 1}"
+            entry = f"\n## {did} · {now()[:10]} · {title.strip()}\n\n"
+            if by:
+                entry += f"_by {by}_\n\n"
+            if body.strip():
+                entry += body.strip() + "\n"
+            with open(self.decisions, "a") as f:
+                f.write(entry)
+            return did
+
+    def read_handoff(self):
+        try:
+            with open(self.handoff) as f:
+                return f.read()
+        except FileNotFoundError:
+            return ""
+
+    def write_handoff(self, text, by=""):
+        if not text.strip():
+            raise AgentsError("the handoff is empty")
+        self.ensure()
+        head = f"# Handoff\n\n_Written {now()}" + (f" by {by}" if by else "") + "_\n\n"
+        body = re.sub(r"\A\s*# Handoff\s*\n", "", text.strip()) + "\n"
+        with self.lock():
+            atomic_write(self.handoff, head + body)
+
+    # -- runs ----------------------------------------------------------------
+    def run_meta(self, rid):
+        path = os.path.join(self.runs, f"{rid}.json")
+        try:
+            with open(path) as f:
+                meta = json.load(f)
+        except FileNotFoundError:
+            raise AgentsError(f"no run {rid}")
+        if meta.get("status") == "running" and meta.get("pid") and not pid_alive(meta["pid"]):
+            # The worker died without recording its end (container restart, kill -9)
+            meta.update(status="lost", ended=now())
+            atomic_write(path, json.dumps(meta, indent=2) + "\n")
+        return meta
+
+    def save_run(self, meta):
+        atomic_write(os.path.join(self.runs, f"{meta['id']}.json"), json.dumps(meta, indent=2) + "\n")
+
+    def runs_list(self, task=None):
+        out = []
+        if not os.path.isdir(self.runs):
+            return out
+        for name in sorted(os.listdir(self.runs)):
+            if name.endswith(".json"):
+                with contextlib.suppress(AgentsError, ValueError, OSError):
+                    m = self.run_meta(name[:-5])
+                    if not task or m.get("task") == norm_id(task):
+                        out.append(m)
+        return out
+
+    def run_output(self, rid, tail=None):
+        try:
+            with open(os.path.join(self.runs, f"{rid}.md"), errors="replace") as f:
+                text = f.read()
+        except FileNotFoundError:
+            return ""
+        if tail:
+            text = "\n".join(text.splitlines()[-tail:])
+        return text
+
+
+def norm_id(tid):
+    tid = str(tid).strip()
+    return f"T{tid}" if tid.isdigit() else tid.upper()
+
+
+def pid_alive(pid):
+    try:
+        os.kill(int(pid), 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except (ValueError, OSError):
+        return False
+    # A zombie child counts as gone
+    try:
+        with open(f"/proc/{int(pid)}/stat") as f:
+            return f.read().split(")")[-1].split()[0] != "Z"
+    except OSError:
+        return True
+
+
+def render_tasks_md(tasks):
+    lines = ["# Tasks", "", "_Generated from tasks.json by `agents`; change tasks with the "
+             "`agents` MCP server or command, not here._", ""]
+    for status in STATUSES:
+        group = [t for t in tasks if t.get("status") == status]
+        if not group:
+            continue
+        lines += [f"## {status}", ""]
+        for t in group:
+            meta = ", ".join(x for x in (t.get("owner") and f"owner: {t['owner']}",
+                                         t.get("model") and f"model: {t['model']}",
+                                         t.get("depends_on") and "after: " + " ".join(t["depends_on"])) if x)
+            lines.append(f"- **{t['id']}** {t['title']}" + (f" ({meta})" if meta else ""))
+            if t.get("next_step") and status in OPEN:
+                lines.append(f"  - next: {t['next_step']}")
+        lines.append("")
+    if not tasks:
+        lines.append("No tasks yet.")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def fmt_task(t, full=False):
+    s = f"{t['id']} [{t['status']}] {t['title']}"
+    extra = [f"owner={t['owner']}" if t.get("owner") else "", f"model={t['model']}" if t.get("model") else "",
+             "after=" + ",".join(t["depends_on"]) if t.get("depends_on") else ""]
+    extra = [e for e in extra if e]
+    if extra:
+        s += "  (" + " ".join(extra) + ")"
+    if t.get("next_step") and t["status"] in OPEN:
+        s += f"\n    next: {t['next_step']}"
+    if full:
+        if t.get("description"):
+            s += "\n\n" + t["description"].rstrip()
+        for n in t.get("notes", []):
+            s += f"\n  - {n['at']} {n.get('by') or ''}: {n['text']}"
+        if t.get("runs"):
+            s += "\n  runs: " + " ".join(t["runs"])
+        s += f"\n  created {t.get('created', '')}, updated {t.get('updated', '')}"
+    return s
+
+
+def fmt_run(m):
+    s = f"{m['id']} [{m['status']}] {m['backend']}" + (f":{m['model']}" if m.get("model") else "")
+    if m.get("task"):
+        s += f" task={m['task']}"
+    s += f" started={m.get('started', '')}"
+    if m.get("ended"):
+        s += f" ended={m['ended']}"
+    if m.get("exit_code") is not None:
+        s += f" exit={m['exit_code']}"
+    return s
+
+
+def briefing(store, decisions=5):
+    store.ensure()
+    out = [f"# Orchestration briefing: {store.project}", ""]
+    instr = [n for n in ("AGENTS.md", "CLAUDE.md", "GEMINI.md") if os.path.exists(os.path.join(store.project, n))]
+    out.append("Project instructions: " + (", ".join(instr) if instr else "none (run `agents init`)"))
+    out.append(f"State: {os.path.relpath(store.state, store.project)}/ "
+               "(tasks.json, decisions.md, handoff.md); runs: .agents/runs/")
+    out += ["", store.read_handoff().strip(), ""]
+    tasks = store.tasks("open")
+    out.append(f"## Open tasks ({len(tasks)})")
+    out += [""] + ([fmt_task(t) for t in tasks] or ["none"]) + [""]
+    running = [m for m in store.runs_list() if m["status"] == "running"]
+    if running:
+        out += ["## Running workers", ""] + [fmt_run(m) for m in running] + [""]
+    recent = [m for m in store.runs_list() if m["status"] != "running"][-5:]
+    if recent:
+        out += ["## Latest finished runs", ""] + [fmt_run(m) for m in recent] + [""]
+    ds = store.decisions_list()
+    out.append(f"## Latest decisions ({len(ds)} in total)")
+    out += [""] + (ds[-decisions:] or ["none"]) + [""]
+    cfg = store.config()
+    out.append("## Worker aliases (dispatch MODEL)")
+    out += [""] + [f"- {k}: {v}" for k, v in cfg["aliases"].items()]
+    out += ["", "Backends: claude[:model], codex[:model], gemini|agy[:model]."]
+    return "\n".join(out).rstrip() + "\n"
+
+
+# ---------------------------------------------------------------------------
+# Init: instruction files
+# ---------------------------------------------------------------------------
+def init_project(store):
+    store.ensure()
+    msgs = []
+    if not os.path.exists(store.config_file):
+        atomic_write(store.config_file, json.dumps(DEFAULT_CONFIG, indent=2) + "\n")
+        msgs.append("created .agents/config.json")
+    agents_md = os.path.join(store.project, "AGENTS.md")
+    if not os.path.lexists(agents_md):
+        claude = os.path.join(store.project, "CLAUDE.md")
+        if os.path.isfile(claude) and not os.path.islink(claude):
+            # Keep the existing instructions: they become AGENTS.md
+            os.rename(claude, agents_md)
+            with open(agents_md, "a") as f:
+                f.write("\n## Orchestration" + AGENTS_MD.split("## Orchestration", 1)[1])
+            msgs.append("moved CLAUDE.md to AGENTS.md and added an Orchestration section")
+        else:
+            atomic_write(agents_md, AGENTS_MD)
+            msgs.append("created AGENTS.md")
+    for name in ("CLAUDE.md", "GEMINI.md"):
+        p = os.path.join(store.project, name)
+        if os.path.islink(p) and os.readlink(p) == "AGENTS.md":
+            continue
+        if os.path.lexists(p):
+            msgs.append(f"kept your {name}; make it a link (ln -sf AGENTS.md {name}) to share one set of instructions")
+            continue
+        os.symlink("AGENTS.md", p)
+        msgs.append(f"linked {name} -> AGENTS.md")
+    return msgs
+
+
+# ---------------------------------------------------------------------------
+# Dispatch
+# ---------------------------------------------------------------------------
+def resolve_model(store, spec):
+    cfg = store.config()
+    seen = set()
+    while spec in cfg["aliases"] and spec not in seen:
+        seen.add(spec)
+        spec = cfg["aliases"][spec]
+    backend, _, model = spec.partition(":")
+    backend = BACKEND_ALIASES.get(backend, backend)
+    backends = dict(BACKENDS)
+    backends.update(cfg["backends"])
+    if backend not in backends:
+        raise AgentsError(f"unknown backend '{backend}' (known: {', '.join(sorted(backends))}; "
+                          f"aliases: {', '.join(sorted(cfg['aliases']))})")
+    return backend, model, backends[backend]
+
+
+def build_command(bdef, prompt, model):
+    cmd, stdin = [], prompt
+    for a in bdef["command"]:
+        if "{prompt}" in a:
+            cmd.append(a.replace("{prompt}", prompt))
+            stdin = None
+        else:
+            cmd.append(a)
+    if model:
+        cmd += [a.replace("{model}", model) for a in bdef.get("model_args", [])]
+    return cmd, stdin
+
+
+def worker_prompt(store, task, extra):
+    body = ""
+    if task.get("description"):
+        body += task["description"].rstrip() + "\n"
+    if task.get("next_step"):
+        body += f"Next step: {task['next_step']}\n"
+    if extra:
+        body += f"\nInstructions from the orchestrator:\n{extra.rstrip()}\n"
+    return WORKER_PROMPT.format(project=store.project, id=task["id"], title=task["title"], body=body)
+
+
+def start_run(store, spec, task_id=None, prompt=None, background=True, by=""):
+    store.ensure()
+    backend, model, bdef = resolve_model(store, spec)
+    task = store.task(task_id) if task_id else None
+    if not task and not (prompt and prompt.strip()):
+        raise AgentsError("give a task, a prompt or both")
+    text = worker_prompt(store, task, prompt) if task else prompt
+    stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    rid = f"{task['id'] if task else 'adhoc'}-{stamp}-{backend}"
+    n = 1
+    while os.path.exists(os.path.join(store.runs, f"{rid}.json")):
+        n += 1
+        rid = f"{task['id'] if task else 'adhoc'}-{stamp}-{backend}-{n}"
+    cmd, _ = build_command(bdef, "<prompt>", model)
+    if not shutil.which(cmd[0]):
+        raise AgentsError(f"'{cmd[0]}' is not installed here (backend {backend})")
+    meta = {"id": rid, "task": task["id"] if task else None, "backend": backend, "model": model,
+            "spec": spec, "status": "running", "started": now(), "ended": None, "exit_code": None,
+            "pid": None, "by": by, "command": cmd, "output": f".agents/runs/{rid}.md"}
+    with open(os.path.join(store.runs, f"{rid}.prompt"), "w") as f:
+        f.write(text)
+    store.save_run(meta)
+    if task:
+        store.update_task(task["id"], by=by, status="in_progress", owner=f"{backend}" + (f":{model}" if model else ""),
+                          run=rid, note=f"dispatched to {spec} as run {rid}")
+    if background:
+        p = subprocess.Popen([sys.executable, "-I", os.path.abspath(__file__), "_worker", rid],
+                             cwd=store.project, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True,
+                             env=dict(os.environ, AGENTS_PROJECT=store.project))
+        # The worker records its own pid (saving here could overwrite a quick end)
+        meta["pid"] = p.pid
+        return meta
+    return run_worker(store, rid)
+
+
+def run_worker(store, rid):
+    meta = store.run_meta(rid)
+    backend, model, bdef = resolve_model(store, meta["spec"])
+    with open(os.path.join(store.runs, f"{rid}.prompt")) as f:
+        prompt = f.read()
+    cmd, stdin = build_command(bdef, prompt, model)
+    meta["pid"] = os.getpid()
+    store.save_run(meta)
+    out_path = os.path.join(store.runs, f"{rid}.md")
+    env = dict(os.environ, AGENTS_PROJECT=store.project, AGENTS_RUN_ID=rid)
+    if meta.get("task"):
+        env["AGENTS_TASK"] = meta["task"]
+    with open(out_path, "w") as out:
+        out.write(f"<!-- run {rid}: {backend}{':' + model if model else ''}, task {meta.get('task')}, "
+                  f"started {meta['started']} -->\n\n")
+        out.flush()
+        try:
+            p = subprocess.Popen(cmd, cwd=store.project, env=env, stdout=out, stderr=subprocess.STDOUT,
+                                 stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL, text=True)
+            if stdin is not None:
+                with contextlib.suppress(BrokenPipeError):
+                    p.stdin.write(stdin)
+                    p.stdin.close()
+            code = p.wait()
+        except OSError as e:
+            out.write(f"\nagents: could not start {cmd[0]}: {e}\n")
+            code = 127
+    meta = store.run_meta(rid)
+    meta.update(status="done" if code == 0 else "failed", exit_code=code, ended=now())
+    store.save_run(meta)
+    if meta.get("task"):
+        tail = store.run_output(rid, tail=1).strip()[:200]
+        if code == 0:
+            store.update_task(meta["task"], by=f"run {rid}", status="review",
+                              note=f"run {rid} finished; output in {meta['output']}")
+        else:
+            store.update_task(meta["task"], by=f"run {rid}", status="blocked",
+                              note=f"run {rid} failed (exit {code}): {tail}")
+    return meta
+
+
+# ---------------------------------------------------------------------------
+# MCP registration for the CLIs
+# ---------------------------------------------------------------------------
+def server_entry(command):
+    return {"command": command, "args": ["mcp"]}
+
+
+def merge_json_server(path, entry, extra=None):
+    """Adds mcpServers.agents to a JSON config file; returns True if it changed."""
+    data = {}
+    if os.path.exists(path):
+        with open(path) as f:
+            text = f.read()
+        if text.strip():
+            data = json.loads(text)
+    want = dict(extra or {}, **entry)
+    servers = data.setdefault("mcpServers", {})
+    if servers.get(SERVER_NAME) == want:
+        return False
+    servers[SERVER_NAME] = want
+    atomic_write(path, json.dumps(data, indent=2) + "\n")
+    if path.endswith(".claude.json"):
+        os.chmod(path, 0o600)
+    return True
+
+
+def register(clients, command, codex_config=None):
+    msgs = []
+    home = os.path.expanduser("~")
+    for c in clients:
+        try:
+            if c == "claude":
+                cfg_dir = os.environ.get("CLAUDE_CONFIG_DIR")
+                path = os.path.join(cfg_dir, ".claude.json") if cfg_dir else os.path.join(home, ".claude.json")
+                changed = merge_json_server(path, server_entry(command), {"type": "stdio", "env": {}})
+            elif c in ("agy", "gemini", "antigravity"):
+                path = os.path.join(home, ".gemini", "config", "mcp_config.json")
+                changed = merge_json_server(path, server_entry(command))
+            elif c == "codex":
+                path = codex_config or os.path.join(os.environ.get("CODEX_HOME", os.path.join(home, ".codex")), "config.toml")
+                text = open(path).read() if os.path.exists(path) else ""
+                if re.search(r"^\[mcp_servers\.%s\]" % SERVER_NAME, text, flags=re.M):
+                    changed = False
+                else:
+                    block = (f"\n# The agents MCP server: shared orchestration state (orchestrator add-on)\n"
+                             f"[mcp_servers.{SERVER_NAME}]\ncommand = {json.dumps(command)}\nargs = [\"mcp\"]\n"
+                             f"tool_timeout_sec = 120\n")
+                    atomic_write(path, (text.rstrip("\n") + "\n" if text else "") + block)
+                    changed = True
+            else:
+                msgs.append(f"unknown client '{c}' (claude, codex, agy)")
+                continue
+            msgs.append(f"{c}: {'registered in' if changed else 'already in'} {path}")
+        except (OSError, ValueError) as e:
+            msgs.append(f"{c}: could not register ({e})")
+    return msgs
+
+
+# ---------------------------------------------------------------------------
+# MCP server (stdio, JSON-RPC 2.0, one message per line)
+# ---------------------------------------------------------------------------
+def _p(type_, desc, **kw):
+    return dict(type=type_, description=desc, **kw)
+
+
+_PROJECT = _p("string", "Project folder (optional; default: the server's project)")
+TOOLS = [
+    {"name": "get_briefing", "description": "Start here when you orchestrate. Returns the handoff of the "
+     "previous orchestrator, open tasks, running workers, latest decisions and the worker aliases.",
+     "props": {}, "required": [], "ro": True},
+    {"name": "list_tasks", "description": "List tasks. status: open (default), all, or one of " + ", ".join(STATUSES) + ".",
+     "props": {"status": _p("string", "Filter"), "owner": _p("string", "Filter by owner")}, "required": [], "ro": True},
+    {"name": "get_task", "description": "One task with its description, notes and runs.",
+     "props": {"id": _p("string", "Task id, e.g. T3")}, "required": ["id"], "ro": True},
+    {"name": "add_task", "description": "Create a task (status todo).",
+     "props": {"title": _p("string", "Short title"), "description": _p("string", "What to do and how to check it"),
+               "next_step": _p("string", "The very next step"),
+               "model": _p("string", "Suggested worker: alias or backend[:model]"),
+               "depends_on": _p("array", "Task ids that must be done first", items={"type": "string"})},
+     "required": ["title"]},
+    {"name": "update_task", "description": "Change a task: status (" + ", ".join(STATUSES) + "), owner, "
+     "next step, title, description, model, and/or append a note.",
+     "props": {"id": _p("string", "Task id"), "status": _p("string", "New status", enum=list(STATUSES)),
+               "owner": _p("string", "Who works on it"), "next_step": _p("string", "The very next step"),
+               "note": _p("string", "Note to append"), "title": _p("string", "New title"),
+               "description": _p("string", "New description"), "model": _p("string", "Suggested worker")},
+     "required": ["id"]},
+    {"name": "add_decision", "description": "Record a decision (append-only) that later orchestrators must respect.",
+     "props": {"title": _p("string", "The decision in one line"), "body": _p("string", "Why, alternatives, consequences")},
+     "required": ["title"]},
+    {"name": "list_decisions", "description": "The latest decisions.",
+     "props": {"limit": _p("integer", "How many (default 20)")}, "required": [], "ro": True},
+    {"name": "read_handoff", "description": "The current handoff note.", "props": {}, "required": [], "ro": True},
+    {"name": "write_handoff", "description": "Replace the handoff note. Call it before you stop orchestrating: "
+     "where things stand, what is running, what comes next, anything the next orchestrator must know.",
+     "props": {"text": _p("string", "Markdown")}, "required": ["text"]},
+    {"name": "dispatch", "description": "Start a worker agent in the background on a task (and/or a prompt). "
+     "model: an alias from .agents/config.json (e.g. worker, cheap, planner) or backend[:model] with backend "
+     "claude, codex or gemini. The task goes to in_progress; when the worker ends it goes to review (or blocked). "
+     "Returns the run id; check it with get_run.",
+     "props": {"model": _p("string", "Alias or backend[:model]"), "task_id": _p("string", "Task id"),
+               "prompt": _p("string", "Extra instructions, or the whole prompt without a task")},
+     "required": ["model"]},
+    {"name": "get_run", "description": "Status of a worker run and the end of its output.",
+     "props": {"run_id": _p("string", "Run id"), "tail": _p("integer", "Output lines (default 60, 0 = all)")},
+     "required": ["run_id"], "ro": True},
+    {"name": "list_runs", "description": "Worker runs, oldest first.",
+     "props": {"task_id": _p("string", "Only this task's runs"), "status": _p("string", "running, done, failed, lost")},
+     "required": [], "ro": True},
+]
+
+
+class McpServer:
+    def __init__(self, project=None):
+        self.fixed_project = project
+        self.client = "mcp"
+        self.roots = None
+        self.client_roots = False
+        self.pending = []
+        self.next_req = 1
+
+    def send(self, msg):
+        sys.stdout.write(json.dumps(msg, ensure_ascii=False) + "\n")
+        sys.stdout.flush()
+
+    def read(self):
+        if self.pending:
+            return self.pending.pop(0)
+        while True:
+            line = sys.stdin.readline()
+            if not line:
+                return None
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                return json.loads(line)
+            except ValueError:
+                self.send({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}})
+
+    def ask_roots(self):
+        """The client's workspace folders (MCP roots), when it offers them."""
+        if self.roots is not None or not self.client_roots:
+            return self.roots or []
+        rid = f"agents-{self.next_req}"
+        self.next_req += 1
+        self.send({"jsonrpc": "2.0", "id": rid, "method": "roots/list"})
+        self.roots = []
+        while True:
+            line = sys.stdin.readline()
+            if not line:
+                break
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                continue
+            if msg.get("id") == rid and "method" not in msg:
+                for r in (msg.get("result") or {}).get("roots", []):
+                    uri = r.get("uri", "")
+                    if uri.startswith("file://"):
+                        self.roots.append(re.sub(r"%([0-9A-Fa-f]{2})", lambda m: chr(int(m.group(1), 16)), uri[7:]))
+                break
+            self.pending.append(msg)
+        return self.roots
+
+    def store(self, args):
+        if args.get("project"):
+            return Store(os.path.abspath(args["project"]))
+        if self.fixed_project:
+            return Store(self.fixed_project)
+        if os.environ.get("AGENTS_PROJECT"):
+            return Store(find_project())
+        cwd = os.getcwd()
+        found = find_project(cwd)
+        # A project found from the server's folder wins; otherwise the client's first root
+        if not os.path.isdir(os.path.join(found, ".agents")):
+            for root in self.ask_roots():
+                if os.path.isdir(root):
+                    return Store(find_project(root))
+        return Store(found)
+
+    def by(self):
+        rid = os.environ.get("AGENTS_RUN_ID")
+        return f"{self.client} (run {rid})" if rid else self.client
+
+    def call(self, name, a):
+        s = self.store(a)
+        if name == "get_briefing":
+            return briefing(s)
+        if name == "list_tasks":
+            st = a.get("status") or "open"
+            ts = s.tasks(None if st == "all" else st, a.get("owner"))
+            return "\n".join(fmt_task(t) for t in ts) or f"No {st} tasks."
+        if name == "get_task":
+            return fmt_task(s.task(a["id"]), full=True)
+        if name == "add_task":
+            t = s.add_task(a["title"], a.get("description", ""), a.get("next_step", ""), a.get("model", ""),
+                           a.get("depends_on"), by=self.by())
+            return f"Created {fmt_task(t)}"
+        if name == "update_task":
+            fields = {k: a.get(k) for k in ("status", "owner", "next_step", "title", "description", "model")}
+            t = s.update_task(a["id"], by=self.by(), note=a.get("note"), **fields)
+            return f"Updated {fmt_task(t)}"
+        if name == "add_decision":
+            return f"Recorded {s.add_decision(a['title'], a.get('body', ''), by=self.by())}"
+        if name == "list_decisions":
+            ds = s.decisions_list()[-int(a.get("limit") or 20):]
+            return "\n\n".join(ds) or "No decisions yet."
+        if name == "read_handoff":
+            return s.read_handoff() or "No handoff yet."
+        if name == "write_handoff":
+            s.write_handoff(a["text"], by=self.by())
+            return "Handoff written to .agents/state/handoff.md."
+        if name == "dispatch":
+            m = start_run(s, a["model"], a.get("task_id"), a.get("prompt"), background=True, by=self.by())
+            return f"Started {fmt_run(m)}\nCheck it with get_run(run_id=\"{m['id']}\")."
+        if name == "get_run":
+            m = s.run_meta(a["run_id"])
+            tail = a.get("tail")
+            out = s.run_output(m["id"], tail=None if tail == 0 else int(tail or 60))
+            return fmt_run(m) + f"\noutput: {m['output']}\n\n" + (out or "(no output yet)")
+        if name == "list_runs":
+            ms = s.runs_list(a.get("task_id"))
+            if a.get("status"):
+                ms = [m for m in ms if m["status"] == a["status"]]
+            return "\n".join(fmt_run(m) for m in ms) or "No runs."
+        raise AgentsError(f"unknown tool {name}")
+
+    def tool_list(self):
+        out = []
+        for t in TOOLS:
+            props = dict(t["props"], project=_PROJECT)
+            item = {"name": t["name"], "description": t["description"],
+                    "inputSchema": {"type": "object", "properties": props, "required": t["required"]}}
+            item["annotations"] = {"readOnlyHint": bool(t.get("ro")), "destructiveHint": False}
+            out.append(item)
+        return out
+
+    def handle(self, msg):
+        method = msg.get("method")
+        if method is None:
+            return  # a response to something we didn't ask
+        if method == "initialize":
+            p = msg.get("params") or {}
+            self.client = (p.get("clientInfo") or {}).get("name") or "mcp"
+            self.client_roots = "roots" in (p.get("capabilities") or {})
+            version = p.get("protocolVersion") or "2025-06-18"
+            return {"protocolVersion": version, "capabilities": {"tools": {"listChanged": False}},
+                    "serverInfo": {"name": SERVER_NAME, "version": VERSION},
+                    "instructions": "Shared orchestration state for every model. Orchestrators: call get_briefing "
+                                    "first and write_handoff before stopping; dispatch work to workers."}
+        if method == "ping":
+            return {}
+        if method == "tools/list":
+            return {"tools": self.tool_list()}
+        if method == "tools/call":
+            p = msg.get("params") or {}
+            try:
+                text = self.call(p.get("name"), p.get("arguments") or {})
+                return {"content": [{"type": "text", "text": text}], "isError": False}
+            except (AgentsError, KeyError, ValueError, OSError) as e:
+                err = f"missing argument {e}" if isinstance(e, KeyError) else str(e)
+                return {"content": [{"type": "text", "text": f"Error: {err}"}], "isError": True}
+        if method in ("resources/list", "prompts/list"):
+            return {method.split("/")[0]: []}
+        if method.startswith("notifications/"):
+            return None
+        raise LookupError(method)
+
+    def serve(self):
+        while True:
+            msg = self.read()
+            if msg is None:
+                return
+            if not isinstance(msg, dict):
+                continue
+            mid = msg.get("id")
+            try:
+                result = self.handle(msg)
+            except LookupError as e:
+                if mid is not None:
+                    self.send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": f"method not found: {e}"}})
+                continue
+            except Exception as e:  # never die on one bad request
+                if mid is not None:
+                    self.send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32603, "message": str(e)}})
+                continue
+            if mid is not None and "method" in msg:
+                self.send({"jsonrpc": "2.0", "id": mid, "result": result if result is not None else {}})
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+def read_arg(v):
+    if v == "-":
+        return sys.stdin.read()
+    return v or ""
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="agents", description=__doc__.split("\n\n")[0],
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--project", help="project folder (default: see `agents help`)")
+    ap.add_argument("--version", action="version", version=f"agents {VERSION}")
+    sub = ap.add_subparsers(dest="cmd")
+    sub.add_parser("help")
+    sub.add_parser("init")
+    sub.add_parser("brief")
+    sub.add_parser("prompt")
+    p = sub.add_parser("tasks"); p.add_argument("-s", "--status", default="open")
+    p = sub.add_parser("task"); ts = p.add_subparsers(dest="action", required=True)
+    q = ts.add_parser("add"); q.add_argument("title"); q.add_argument("-d", "--description", default="")
+    q.add_argument("-n", "--next", default=""); q.add_argument("--model", default=""); q.add_argument("--after", nargs="*", default=[])
+    q = ts.add_parser("show"); q.add_argument("id")
+    q = ts.add_parser("set"); q.add_argument("id"); q.add_argument("-s", "--status", choices=STATUSES)
+    q.add_argument("-o", "--owner"); q.add_argument("-n", "--next"); q.add_argument("-m", "--note")
+    q.add_argument("--model"); q.add_argument("--title")
+    p = sub.add_parser("decide"); p.add_argument("title"); p.add_argument("text", nargs="?", default="")
+    p = sub.add_parser("decisions"); p.add_argument("-n", type=int, default=10)
+    p = sub.add_parser("handoff"); p.add_argument("action", nargs="?", choices=("show", "write"), default="show")
+    p.add_argument("text", nargs="?", default="-")
+    p = sub.add_parser("run"); p.add_argument("model"); p.add_argument("-t", "--task")
+    p.add_argument("-p", "--prompt"); p.add_argument("--bg", action="store_true")
+    p = sub.add_parser("runs"); p.add_argument("-t", "--task")
+    p = sub.add_parser("run-show"); p.add_argument("run"); p.add_argument("--tail", type=int, default=0)
+    sub.add_parser("mcp")
+    p = sub.add_parser("register"); p.add_argument("clients", nargs="*", default=["claude", "codex", "agy"])
+    p.add_argument("--codex-config"); p.add_argument("--command", default=os.path.abspath(sys.argv[0]))
+    p = sub.add_parser("_worker"); p.add_argument("run")
+    a = ap.parse_args(argv)
+
+    if a.cmd in (None, "help"):
+        print(__doc__.strip())
+        return 0
+    if a.project:
+        os.environ["AGENTS_PROJECT"] = os.path.abspath(a.project)
+    if a.cmd == "mcp":
+        McpServer(os.environ.get("AGENTS_PROJECT")).serve()
+        return 0
+    if a.cmd == "register":
+        for m in register(a.clients, a.command, a.codex_config):
+            print(m)
+        return 0
+    if a.cmd == "prompt":
+        print(ORCH_PROMPT)
+        return 0
+    s = Store(find_project())
+    by = os.environ.get("AGENTS_BY") or os.environ.get("USER") or "cli"
+    try:
+        if a.cmd == "init":
+            for m in init_project(s):
+                print(m)
+            print(f"Project: {s.project}")
+        elif a.cmd == "brief":
+            print(briefing(s), end="")
+        elif a.cmd == "tasks":
+            ts_ = s.tasks(None if a.status == "all" else a.status)
+            print("\n".join(fmt_task(t) for t in ts_) or f"No {a.status} tasks.")
+        elif a.cmd == "task" and a.action == "add":
+            print(fmt_task(s.add_task(a.title, a.description, a.next, a.model, a.after, by=by)))
+        elif a.cmd == "task" and a.action == "show":
+            print(fmt_task(s.task(a.id), full=True))
+        elif a.cmd == "task" and a.action == "set":
+            print(fmt_task(s.update_task(a.id, by=by, note=a.note, status=a.status, owner=a.owner,
+                                         next_step=a.next, model=a.model, title=a.title)))
+        elif a.cmd == "decide":
+            print(s.add_decision(a.title, read_arg(a.text), by=by))
+        elif a.cmd == "decisions":
+            print("\n\n".join(s.decisions_list()[-a.n:]) or "No decisions yet.")
+        elif a.cmd == "handoff":
+            if a.action == "show":
+                print(s.read_handoff(), end="")
+            else:
+                s.write_handoff(read_arg(a.text), by=by)
+        elif a.cmd == "run":
+            m = start_run(s, a.model, a.task, read_arg(a.prompt) if a.prompt else None, background=a.bg, by=by)
+            print(fmt_run(m))
+            if not a.bg:
+                print(f"output: {m['output']}")
+                return 0 if m["status"] == "done" else 1
+        elif a.cmd == "runs":
+            print("\n".join(fmt_run(m) for m in s.runs_list(a.task)) or "No runs.")
+        elif a.cmd == "run-show":
+            m = s.run_meta(a.run)
+            print(fmt_run(m))
+            print(s.run_output(m["id"], tail=a.tail or None), end="")
+        elif a.cmd == "_worker":
+            signal.signal(signal.SIGHUP, signal.SIG_IGN)
+            run_worker(s, a.run)
+    except AgentsError as e:
+        die(str(e))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

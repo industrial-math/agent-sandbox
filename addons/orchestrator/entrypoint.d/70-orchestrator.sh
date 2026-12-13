@@ -1,0 +1,37 @@
+# orchestrator add-on, sourced by the entrypoint as root before it drops to `agent`.
+# Runs after the coding-agent add-ons' hooks (sorted by add-on name) and registers the
+# `agents` MCP server (bin/agents, on PATH) with each of them that is mounted:
+#   claude-code  ~/.claude/.claude.json, user scope (as agent)
+#   antigravity  ~/.gemini/config/mcp_config.json (as agent)
+#   codex        /etc/codex/config.toml, which the codex hook has just rewritten (as root)
+# Existing entries and other servers stay; nothing is written twice.
+# AGENTS_MCP_CLIENTS (sandbox.env) limits the CLIs: e.g. "claude codex", or "none".
+# Never fails the container start.
+orchestrator_setup() {
+    local d=/opt/agent-sandbox/addons/orchestrator bin=/opt/agent-sandbox/bin/agents src
+    local want=" ${AGENTS_MCP_CLIENTS:-claude codex agy} " user=()
+    if [ ! -L "$bin" ] || ! src=$(drop_to_agent cat "$d/bin/agents" 2>/dev/null); then
+        echo "WARN: orchestrator: $d/bin/agents is not readable by agent; add-on inactive." >&2
+        return 0
+    fi
+    case "$want" in *" none "*) echo "orchestrator: MCP registration off (AGENTS_MCP_CLIENTS=none)"; return 0 ;; esac
+    [[ "$want" == *" claude "* && -e /opt/agent-sandbox/addons/claude-code ]] && user+=(claude)
+    [[ "$want" == *" agy "* && -e /opt/agent-sandbox/addons/antigravity ]] && user+=(agy)
+    if [ ${#user[@]} -gt 0 ]; then
+        drop_to_agent "$bin" register --command "$bin" "${user[@]}" | sed 's/^/orchestrator: /' \
+            || echo "WARN: orchestrator: could not register the MCP server for ${user[*]}." >&2
+    fi
+    if [[ "$want" == *" codex "* && -e /opt/agent-sandbox/addons/codex ]]; then
+        if [ -f /etc/codex/config.toml ]; then
+            # The script lives in the agent-owned mount: read as agent, run as root
+            python3 -I - register --command "$bin" --codex-config /etc/codex/config.toml codex <<< "$src" \
+                | sed 's/^/orchestrator: /' \
+                || echo "WARN: orchestrator: could not register the MCP server for codex." >&2
+        else
+            echo "WARN: orchestrator: no /etc/codex/config.toml (codex hook failed?); codex has no agents MCP server." >&2
+        fi
+    fi
+    return 0
+}
+orchestrator_setup || echo "WARN: orchestrator: setup failed." >&2
+unset -f orchestrator_setup
