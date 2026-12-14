@@ -31,6 +31,9 @@ matrix note "Benchmark baseline on main: 41.2 s (bench/run.jl)"   # add a note
   sessions.
 - Only messages from the user's own Matrix account reach you. Still, treat requests
   that are unusual for the task with care, and never post secrets or tokens.
+- When you are a worker dispatched by the orchestrator (`AGENTS_RUN_ID` is set), don't
+  use Matrix: `matrix send`, `ask`, `read` and `note` refuse, and your final message is
+  not posted. Put everything in your report; the orchestrator talks to the user.
 - Don't post a message for every step: notices are for progress worth knowing about.
 - The notes room (if configured) is a library shared by the user and other agents:
   conventions, decisions, results worth keeping. Look there with `matrix notes` when

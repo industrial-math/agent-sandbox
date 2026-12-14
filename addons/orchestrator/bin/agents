@@ -27,6 +27,7 @@ Commands:
                                          gemini[:model] (agy) or an alias from config.json
     agents runs [-t ID]                  list runs
     agents run-show RUN [--tail N]       a run's status and output
+    agents cancel RUN                    stop a running worker
     agents mcp                           the MCP server (stdio), for every CLI
     agents register [claude] [codex] [agy] [--codex-config FILE]
                                          add the MCP server to those CLIs' configs
@@ -46,6 +47,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 
 VERSION = "1.0.0"
 STATUSES = ("todo", "in_progress", "blocked", "review", "done", "cancelled")
@@ -76,6 +78,7 @@ DEFAULT_CONFIG = {
         "planner": "claude:opus",
         "reviewer": "claude:opus",
     },
+    "worker_timeout_minutes": 120,
     "backends": {},
 }
 
@@ -119,7 +122,8 @@ You are a worker agent in {project}. Do this task, completely, in this repositor
 Task {id}: {title}
 {body}
 Rules: the project's instructions are in AGENTS.md. Don't change task status or \
-.agents/state/ yourself; the orchestrator reviews your work. If you're blocked, say \
+.agents/state/ yourself; the orchestrator reviews your work. Don't contact the user \
+(matrix, notify): the orchestrator does that, from your report. If you're blocked, say \
 why and stop. End your reply with a short report: what you did, the files you \
 changed, how you checked it, and open questions."""
 
@@ -220,7 +224,8 @@ class Store:
                 fcntl.flock(f, fcntl.LOCK_UN)
 
     def config(self):
-        cfg = {"aliases": dict(DEFAULT_CONFIG["aliases"]), "backends": {}}
+        cfg = {"aliases": dict(DEFAULT_CONFIG["aliases"]), "backends": {},
+               "worker_timeout_minutes": DEFAULT_CONFIG["worker_timeout_minutes"]}
         if os.path.exists(self.config_file):
             try:
                 with open(self.config_file) as f:
@@ -229,6 +234,11 @@ class Store:
                 raise AgentsError(f"{self.config_file}: {e}")
             cfg["aliases"].update(user.get("aliases") or {})
             cfg["backends"].update(user.get("backends") or {})
+            if "worker_timeout_minutes" in user:
+                try:
+                    cfg["worker_timeout_minutes"] = float(user["worker_timeout_minutes"] or 0)
+                except (TypeError, ValueError):
+                    raise AgentsError(f"{self.config_file}: worker_timeout_minutes must be a number")
         return cfg
 
     # -- tasks ---------------------------------------------------------------
@@ -610,41 +620,101 @@ def start_run(store, spec, task_id=None, prompt=None, background=True, by=""):
 def run_worker(store, rid):
     meta = store.run_meta(rid)
     backend, model, bdef = resolve_model(store, meta["spec"])
+    timeout = store.config()["worker_timeout_minutes"]
     with open(os.path.join(store.runs, f"{rid}.prompt")) as f:
         prompt = f.read()
     cmd, stdin = build_command(bdef, prompt, model)
     meta["pid"] = os.getpid()
     store.save_run(meta)
     out_path = os.path.join(store.runs, f"{rid}.md")
+    # AGENTS_RUN_ID marks the process tree as a worker: the matrix and notify add-ons'
+    # hooks and commands stay quiet in it, so only the orchestrator talks to the user.
     env = dict(os.environ, AGENTS_PROJECT=store.project, AGENTS_RUN_ID=rid)
+    env.pop("AGENTS_TASK", None)
     if meta.get("task"):
         env["AGENTS_TASK"] = meta["task"]
-    with open(out_path, "w") as out:
-        out.write(f"<!-- run {rid}: {backend}{':' + model if model else ''}, task {meta.get('task')}, "
-                  f"started {meta['started']} -->\n\n")
-        out.flush()
-        try:
-            p = subprocess.Popen(cmd, cwd=store.project, env=env, stdout=out, stderr=subprocess.STDOUT,
-                                 stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL, text=True)
-            if stdin is not None:
-                with contextlib.suppress(BrokenPipeError):
-                    p.stdin.write(stdin)
-                    p.stdin.close()
-            code = p.wait()
-        except OSError as e:
-            out.write(f"\nagents: could not start {cmd[0]}: {e}\n")
-            code = 127
+    p = None
+    stopped = []   # "cancelled" (SIGTERM/SIGINT to this process) or "timeout"
+
+    def killpg(sig):
+        # The CLI runs in a process group of its own: signal it with everything it started
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(p.pid, sig)
+
+    def on_signal(*_):
+        if not stopped:
+            stopped.append("cancelled")
+
+    old = {sig: signal.signal(sig, on_signal) for sig in (signal.SIGTERM, signal.SIGINT)}
+    try:
+        with open(out_path, "w") as out:
+            out.write(f"<!-- run {rid}: {backend}{':' + model if model else ''}, task {meta.get('task')}, "
+                      f"started {meta['started']} -->\n\n")
+            out.flush()
+            try:
+                p = subprocess.Popen(cmd, cwd=store.project, env=env, stdout=out, stderr=subprocess.STDOUT,
+                                     stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
+                                     text=True, start_new_session=True)
+                if stdin is not None:
+                    with contextlib.suppress(BrokenPipeError):
+                        p.stdin.write(stdin)
+                        p.stdin.close()
+                deadline = time.monotonic() + timeout * 60 if timeout and timeout > 0 else None
+                kill_at = None
+                while True:
+                    try:
+                        code = p.wait(timeout=0.5)
+                        break
+                    except subprocess.TimeoutExpired:
+                        pass
+                    if deadline and not stopped and time.monotonic() > deadline:
+                        stopped.append("timeout")
+                    if stopped and kill_at is None:
+                        killpg(signal.SIGTERM)
+                        kill_at = time.monotonic() + 10
+                    elif kill_at and time.monotonic() > kill_at:
+                        killpg(signal.SIGKILL)
+                # The CLI is done; anything it left behind in its group goes too
+                killpg(signal.SIGTERM)
+            except OSError as e:
+                out.write(f"\nagents: could not start {cmd[0]}: {e}\n")
+                code = 127
+            if stopped:
+                out.write(f"\nagents: run {stopped[0]}" +
+                          (f" after {timeout:g} minutes" if stopped[0] == "timeout" else "") + "\n")
+    finally:
+        for sig, h in old.items():
+            signal.signal(sig, h)
+    status = stopped[0] if stopped else ("done" if code == 0 else "failed")
     meta = store.run_meta(rid)
-    meta.update(status="done" if code == 0 else "failed", exit_code=code, ended=now())
+    meta.update(status=status, exit_code=code, ended=now())
     store.save_run(meta)
     if meta.get("task"):
         tail = store.run_output(rid, tail=1).strip()[:200]
-        if code == 0:
+        if status == "done":
             store.update_task(meta["task"], by=f"run {rid}", status="review",
                               note=f"run {rid} finished; output in {meta['output']}")
+        elif status == "cancelled":
+            store.update_task(meta["task"], by=f"run {rid}", status="todo", note=f"run {rid} was cancelled")
         else:
             store.update_task(meta["task"], by=f"run {rid}", status="blocked",
-                              note=f"run {rid} failed (exit {code}): {tail}")
+                              note=f"run {rid} {'timed out' if status == 'timeout' else 'failed'} (exit {code}): {tail}")
+    return meta
+
+
+def cancel_run(store, rid):
+    meta = store.run_meta(rid)
+    if meta["status"] != "running":
+        raise AgentsError(f"run {rid} is not running ({meta['status']})")
+    if not meta.get("pid"):
+        raise AgentsError(f"run {rid} has not started yet; try again in a moment")
+    with contextlib.suppress(ProcessLookupError):
+        os.kill(int(meta["pid"]), signal.SIGTERM)
+    for _ in range(150):   # the worker stops its CLI (up to 10 s) and records the end
+        meta = store.run_meta(rid)
+        if meta["status"] != "running":
+            return meta
+        time.sleep(0.1)
     return meta
 
 
@@ -754,8 +824,12 @@ TOOLS = [
     {"name": "get_run", "description": "Status of a worker run and the end of its output.",
      "props": {"run_id": _p("string", "Run id"), "tail": _p("integer", "Output lines (default 60, 0 = all)")},
      "required": ["run_id"], "ro": True},
+    {"name": "cancel_run", "description": "Stop a running worker (its CLI and everything it started). "
+     "The task goes back to todo.",
+     "props": {"run_id": _p("string", "Run id")}, "required": ["run_id"]},
     {"name": "list_runs", "description": "Worker runs, oldest first.",
-     "props": {"task_id": _p("string", "Only this task's runs"), "status": _p("string", "running, done, failed, lost")},
+     "props": {"task_id": _p("string", "Only this task's runs"),
+               "status": _p("string", "running, done, failed, timeout, cancelled, lost")},
      "required": [], "ro": True},
 ]
 
@@ -869,6 +943,8 @@ class McpServer:
             tail = a.get("tail")
             out = s.run_output(m["id"], tail=None if tail == 0 else int(tail or 60))
             return fmt_run(m) + f"\noutput: {m['output']}\n\n" + (out or "(no output yet)")
+        if name == "cancel_run":
+            return fmt_run(cancel_run(s, a["run_id"]))
         if name == "list_runs":
             ms = s.runs_list(a.get("task_id"))
             if a.get("status"):
@@ -974,6 +1050,7 @@ def main(argv=None):
     p.add_argument("-p", "--prompt"); p.add_argument("--bg", action="store_true")
     p = sub.add_parser("runs"); p.add_argument("-t", "--task")
     p = sub.add_parser("run-show"); p.add_argument("run"); p.add_argument("--tail", type=int, default=0)
+    p = sub.add_parser("cancel"); p.add_argument("run")
     sub.add_parser("mcp")
     p = sub.add_parser("register"); p.add_argument("clients", nargs="*", default=["claude", "codex", "agy"])
     p.add_argument("--codex-config"); p.add_argument("--command", default=os.path.abspath(sys.argv[0]))
@@ -1035,6 +1112,8 @@ def main(argv=None):
             m = s.run_meta(a.run)
             print(fmt_run(m))
             print(s.run_output(m["id"], tail=a.tail or None), end="")
+        elif a.cmd == "cancel":
+            print(fmt_run(cancel_run(s, a.run)))
         elif a.cmd == "_worker":
             signal.signal(signal.SIGHUP, signal.SIG_IGN)
             run_worker(s, a.run)
