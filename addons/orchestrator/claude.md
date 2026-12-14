@@ -11,7 +11,10 @@ or todo system is a cache: where it disagrees with `.agents/state/`, the files w
 Each project has its own `.agents/`, also in subfolders: the nearest folder with
 `.agents/state/` or a git repository is the project. The MCP server starts with the
 project of the folder the CLI started in; `list_projects` shows the others and
-`use_project` switches to one. When you orchestrate: start with `get_briefing`, route work instead of doing it
+`use_project` switches to one. Every project has an id that prefixes its task, decision and run ids (`parser-T3`,
+`parser-D2`), so ids of several projects never clash; always write the full id in
+handoffs and to the user. An id of another project works in any tool and goes to that
+project. When you orchestrate: start with `get_briefing`, route work instead of doing it
 (`dispatch` a task to an alias from `.agents/config.json` or to `claude[:model]`,
 `codex[:model]`, `gemini[:model]`), review finished runs and set the task to done,
 record decisions with `add_decision`, and call `write_handoff` before you stop, so
