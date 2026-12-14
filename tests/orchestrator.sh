@@ -142,7 +142,7 @@ check "initialize: server name" "$(head -1 <<< "$out" | jq -r .result.serverInfo
 check "initialize: protocol echoed" "$(head -1 <<< "$out" | jq -r .result.protocolVersion)" "2025-06-18"
 check "no answer to notifications" "$(wc -l <<< "$out" | tr -d ' ')" "2"
 tools=$(sed -n 2p <<< "$out" | jq -r '[.result.tools[].name] | join(" ")')
-check "tools" "$tools" "get_briefing list_tasks get_task add_task update_task add_decision list_decisions read_handoff write_handoff dispatch get_run cancel_run list_runs"
+check "tools" "$tools" "list_projects use_project init_project get_briefing list_tasks get_task add_task update_task add_decision list_decisions read_handoff write_handoff dispatch get_run cancel_run list_runs"
 out=$(mcp "$INIT" \
     "$(call 2 add_task '{"title":"From MCP","next_step":"go"}')" \
     "$(call 3 update_task '{"id":"T13","status":"done","note":"finished"}')" \
@@ -176,6 +176,64 @@ out=$(cd "$R" && { printf '%s\n' "$INITR" "$(call 2 list_tasks '{"status":"all"}
       printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":\"agents-1\",\"result\":{\"roots\":[{\"uri\":\"file://$P\"}]}}"; } | "$A" mcp)
 check "asks for roots" "$(sed -n 2p <<< "$out" | jq -r .method)" "roots/list"
 has "uses the client's root" "$(sed -n 3p <<< "$out" | jq -r '.result.content[0].text')" "T1 \[review\] Write parser"
+
+# --- several projects -----------------------------------------------------------
+# /ws has state; ws/plain is a plain subfolder; ws/sub-a has state of its own (no git);
+# ws/repo-b is a git repository without state; ws/deep/x/sub-c has state
+W=$TMP/ws && mkdir -p "$W/plain" "$W/sub-a/src" "$W/repo-b/lib" "$W/deep/x/sub-c"
+git -C "$W/repo-b" init -q
+(cd "$W" && "$A" init > /dev/null && "$A" task add "ws task" > /dev/null)
+check "init in a subfolder starts a project there" "$(cd "$W/sub-a" && "$A" init | tail -1)" "Project: $W/sub-a"
+(cd "$W/deep/x/sub-c" && "$A" init > /dev/null)
+(cd "$W/sub-a/src" && "$A" task add "a task" > /dev/null)
+check "a subfolder project's own state" "$(jq -r '.tasks[0].title' "$W/sub-a/.agents/state/tasks.json")" "a task"
+check "nearest project from below" "$(cd "$W/sub-a/src" && "$A" tasks)" "T1 [todo] a task"
+check "plain subfolder: the parent's project" "$(cd "$W/plain" && "$A" tasks)" "T1 [todo] ws task"
+check "a git repository is a boundary" "$(cd "$W/repo-b/lib" && "$A" tasks)" "No open tasks."
+test -e "$W/repo-b/.agents" && fail "reading creates no state" || ok "reading creates no state"
+has "brief without state says so" "$(cd "$W/repo-b" && "$A" brief)" "no orchestration state yet"
+test -e "$W/repo-b/.agents" && fail "brief creates no state" || ok "brief creates no state"
+check "--project by folder name" "$(cd "$W" && "$A" --project sub-c tasks)" "No open tasks."
+check "--project by relative path" "$(cd "$W" && "$A" --project sub-a tasks)" "T1 [todo] a task"
+(cd "$W" && "$A" --project nosuch tasks 2> /dev/null) && fail "unknown --project refused" || ok "unknown --project refused"
+check "projects lists them" "$(cd "$W" && "$A" projects | tr -s ' ' | tr '\n' '|')" "* $W| $W/sub-a| $W/deep/x/sub-c|"
+has "brief lists the subprojects" "$(cd "$W" && "$A" brief)" "$W/deep/x/sub-c"
+has "prompt names the project" "$(cd "$W/sub-a/src" && "$A" prompt)" "use_project.*\"$W/sub-a\""
+# MCP: the server starts in /ws (as when the CLI starts there) and switches projects
+wmcp() { printf '%s\n' "$@" | (cd "$W" && "$A" mcp); }
+out=$(wmcp "$INIT" \
+    "$(call 2 list_projects '{}')" \
+    "$(call 3 list_tasks '{"project":"sub-a"}')" \
+    "$(call 4 use_project '{"project":"deep/x/sub-c"}')" \
+    "$(call 5 add_task '{"title":"c task"}')" \
+    "$(call 6 get_briefing '{}')" \
+    "$(call 7 use_project '{"project":"repo-b"}')" \
+    "$(call 8 init_project '{}')" \
+    "$(call 9 use_project '{"project":"/nonexistent"}')")
+t() { sed -n "${1}p" <<< "$out" | jq -r '.result.content[0].text'; }
+has "list_projects marks the current one" "$(t 2)" "^\* $W\$"
+has "list_projects finds subprojects" "$(t 2)" "$W/deep/x/sub-c"
+has "project argument by name" "$(t 3)" "a task"
+has "use_project switches" "$(t 4)" "Using project $W/deep/x/sub-c"
+check "tasks go to the chosen project" "$(jq -r '.tasks[0].title' "$W/deep/x/sub-c/.agents/state/tasks.json")" "c task"
+check "not to the server's folder" "$(jq '.tasks | length' "$W/.agents/state/tasks.json")" "1"
+has "briefing of the chosen project" "$(t 6)" "briefing: $W/deep/x/sub-c"
+has "use_project warns about missing state" "$(t 7)" "no orchestration state yet"
+has "init_project starts it" "$(t 8)" "created AGENTS.md"
+test -d "$W/repo-b/.agents/state" && ok "init_project in the chosen project" || fail "init_project in the chosen project"
+check "unknown project is an error" "$(sed -n 9p <<< "$out" | jq -r '.result.isError')" "true"
+# Ambiguous names
+mkdir -p "$W/two/sub-c" && (cd "$W/two/sub-c" && "$A" init > /dev/null)
+out=$(wmcp "$INIT" "$(call 2 use_project '{"project":"sub-c"}')")
+has "an ambiguous name is refused" "$(t 2)" "several projects"
+# Dispatch from a switched session runs the worker in that project
+cp "$P/.agents/config.json" "$W/sub-a/.agents/config.json"
+out=$(wmcp "$INIT" "$(call 2 use_project '{"project":"sub-a"}')" "$(call 3 dispatch '{"model":"worker","task_id":"T1"}')")
+rid=$(t 3 | awk 'NR==1 {print $2}')
+has "dispatch says where" "$(t 3)" "in $W/sub-a"
+for _ in $(seq 100); do [ "$(jq -r .status "$W/sub-a/.agents/runs/$rid.json" 2>/dev/null)" = "done" ] && break; sleep 0.1; done
+check "worker ran in the chosen project" "$(jq -r .status "$W/sub-a/.agents/runs/$rid.json")" "done"
+check "its task moved there" "$(jq -r '.tasks[0].status' "$W/sub-a/.agents/state/tasks.json")" "review"
 
 # --- registration in the CLIs' configs ------------------------------------------
 H=$TMP/home && mkdir -p "$H/.claude"

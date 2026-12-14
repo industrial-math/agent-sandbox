@@ -8,7 +8,10 @@ output). Use the `agents` MCP server (tools `get_briefing`, `list_tasks`, `add_t
 `agents` command (`agents help`); don't edit the state files by hand. Your own memory
 or todo system is a cache: where it disagrees with `.agents/state/`, the files win.
 
-When you orchestrate: start with `get_briefing`, route work instead of doing it
+Each project has its own `.agents/`, also in subfolders: the nearest folder with
+`.agents/state/` or a git repository is the project. The MCP server starts with the
+project of the folder the CLI started in; `list_projects` shows the others and
+`use_project` switches to one. When you orchestrate: start with `get_briefing`, route work instead of doing it
 (`dispatch` a task to an alias from `.agents/config.json` or to `claude[:model]`,
 `codex[:model]`, `gemini[:model]`), review finished runs and set the task to done,
 record decisions with `add_decision`, and call `write_handoff` before you stop, so
