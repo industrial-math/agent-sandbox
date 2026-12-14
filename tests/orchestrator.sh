@@ -46,16 +46,16 @@ check "and linked" "$(readlink "$Q/CLAUDE.md")" "AGENTS.md"
 # --- tasks, decisions, handoff --------------------------------------------------
 "$A" task add "Write parser" -d "Parse it" -n "read the spec" > /dev/null
 "$A" task add "Test parser" --after T1 > /dev/null
-check "task ids" "$(jq -r '[.tasks[].id] | join(" ")' "$P/.agents/state/tasks.json")" "T1 T2"
-check "depends_on" "$(jq -r '.tasks[1].depends_on[0]' "$P/.agents/state/tasks.json")" "T1"
+check "task ids" "$(jq -r '[.tasks[].id] | join(" ")' "$P/.agents/state/tasks.json")" "proj-T1 proj-T2"
+check "depends_on" "$(jq -r '.tasks[1].depends_on[0]' "$P/.agents/state/tasks.json")" "proj-T1"
 "$A" task add "Bad" --after T9 2> /dev/null && fail "unknown dependency refused" || ok "unknown dependency refused"
 "$A" task set 1 -s in_progress -m "on it" > /dev/null
 check "status set (bare id)" "$(jq -r '.tasks[0].status' "$P/.agents/state/tasks.json")" "in_progress"
 check "note appended" "$(jq -r '.tasks[0].notes[0].text' "$P/.agents/state/tasks.json")" "on it"
 has "tasks.md rendered" "$(cat "$P/.agents/state/tasks.md")" "## in_progress"
 "$A" task set T1 -s bogus 2> /dev/null && fail "bad status refused" || ok "bad status refused"
-check "decision ids" "$("$A" decide "Use Python"; "$A" decide "Stdlib only" "No deps")" "D1
-D2"
+check "decision ids" "$("$A" decide "Use Python"; "$A" decide "Stdlib only" "No deps")" "proj-D1
+proj-D2"
 has "decisions listed" "$("$A" decisions -n 1)" "D2 .* Stdlib only"
 echo "Parser half done" | "$A" handoff write
 has "handoff written" "$("$A" handoff)" "Parser half done"
@@ -82,12 +82,12 @@ cat > "$P/.agents/config.json" <<'JSON'
 }
 JSON
 out=$("$A" run worker -t T1 -p "Be quick")
-has "foreground run done" "$out" "\[done\] fake:m1 task=T1"
+has "foreground run done" "$out" "\[done\] fake:m1 task=proj-T1"
 rid=$(jq -r '.tasks[0].runs[0]' "$P/.agents/state/tasks.json")
 o=$(cat "$P/.agents/runs/$rid.md")
 has "model args" "$o" "model=m1"
-has "AGENTS_TASK in the worker" "$o" "task=T1"
-has "prompt on stdin" "$o" "Task T1: Write parser"
+has "AGENTS_TASK in the worker" "$o" "task=proj-T1"
+has "prompt on stdin" "$o" "Task proj-T1: Write parser"
 has "AGENTS_RUN_ID marks the worker" "$o" "run=$rid"
 has "workers are told not to contact the user" "$o" "Don't contact the user"
 has "orchestrator's instructions" "$o" "Be quick"
@@ -115,16 +115,16 @@ for _ in $(seq 50); do pgrep -f "agents-test-cancelme" > /dev/null && break; sle
 has "cancel" "$("$A" cancel "$rid")" "\[cancelled\]"
 sleep 0.3
 pgrep -f "agents-test-cancelme" > /dev/null && fail "cancel ends the CLI's processes" || ok "cancel ends the CLI's processes"
-check "cancelled task back to todo" "$(jq -r '.tasks[] | select(.id == "T4") | .status' "$P/.agents/state/tasks.json")" "todo"
+check "cancelled task back to todo" "$(jq -r '.tasks[] | select(.id == "proj-T4") | .status' "$P/.agents/state/tasks.json")" "todo"
 "$A" cancel "$rid" 2> /dev/null && fail "cancel of a finished run refused" || ok "cancel of a finished run refused"
 # Timeout: a worker that never exits (as claude -p did with the matrix listener)
 jq '.worker_timeout_minutes = 0.02' "$P/.agents/config.json" > "$TMP/c" && mv "$TMP/c" "$P/.agents/config.json"
 start=$SECONDS
 "$A" run slow:hangs -t T5 > /dev/null 2>&1 && fail "a timed-out run exits non-zero" || ok "a timed-out run exits non-zero"
 check "the timeout ends it" "$(( SECONDS - start < 10 ))" 1
-rid=$(jq -r '.tasks[] | select(.id == "T5") | .runs[-1]' "$P/.agents/state/tasks.json")
+rid=$(jq -r '.tasks[] | select(.id == "proj-T5") | .runs[-1]' "$P/.agents/state/tasks.json")
 check "run status timeout" "$(jq -r .status "$P/.agents/runs/$rid.json")" "timeout"
-check "timed-out task blocked" "$(jq -r '.tasks[] | select(.id == "T5") | .status' "$P/.agents/state/tasks.json")" "blocked"
+check "timed-out task blocked" "$(jq -r '.tasks[] | select(.id == "proj-T5") | .status' "$P/.agents/state/tasks.json")" "blocked"
 pgrep -f "agents-test-hangs" > /dev/null && fail "timeout ends the CLI's processes" || ok "timeout ends the CLI's processes"
 jq 'del(.worker_timeout_minutes)' "$P/.agents/config.json" > "$TMP/c" && mv "$TMP/c" "$P/.agents/config.json"
 
@@ -142,7 +142,7 @@ check "initialize: server name" "$(head -1 <<< "$out" | jq -r .result.serverInfo
 check "initialize: protocol echoed" "$(head -1 <<< "$out" | jq -r .result.protocolVersion)" "2025-06-18"
 check "no answer to notifications" "$(wc -l <<< "$out" | tr -d ' ')" "2"
 tools=$(sed -n 2p <<< "$out" | jq -r '[.result.tools[].name] | join(" ")')
-check "tools" "$tools" "list_projects use_project init_project get_briefing list_tasks get_task add_task update_task add_decision list_decisions read_handoff write_handoff dispatch get_run cancel_run list_runs"
+check "tools" "$tools" "list_projects use_project init_project set_project_id get_briefing list_tasks get_task add_task update_task add_decision list_decisions read_handoff write_handoff dispatch get_run cancel_run list_runs"
 out=$(mcp "$INIT" \
     "$(call 2 add_task '{"title":"From MCP","next_step":"go"}')" \
     "$(call 3 update_task '{"id":"T13","status":"done","note":"finished"}')" \
@@ -153,15 +153,15 @@ out=$(mcp "$INIT" \
     "$(call 8 dispatch '{"model":"worker","task_id":"T13"}')" \
     '{"jsonrpc":"2.0","id":9,"method":"nosuch"}' \
     'not json')
-has "add_task over MCP" "$(sed -n 2p <<< "$out" | jq -r '.result.content[0].text')" "Created T13"
+has "add_task over MCP" "$(sed -n 2p <<< "$out" | jq -r '.result.content[0].text')" "Created proj-T13"
 check "update_task over MCP" "$(jq -r '.tasks[-1].status' "$P/.agents/state/tasks.json")" "in_progress"
 check "note signed with the client" "$(jq -r '.tasks[-1].notes[0].by' "$P/.agents/state/tasks.json")" "test-client"
-has "add_decision over MCP" "$(sed -n 4p <<< "$out" | jq -r '.result.content[0].text')" "Recorded D3"
+has "add_decision over MCP" "$(sed -n 4p <<< "$out" | jq -r '.result.content[0].text')" "Recorded proj-D3"
 has "handoff signed" "$(cat "$P/.agents/state/handoff.md")" "by test-client"
 has "briefing over MCP" "$(sed -n 6p <<< "$out" | jq -r '.result.content[0].text')" "Handoff from MCP"
 check "tool error is isError" "$(sed -n 7p <<< "$out" | jq -r '.result.isError')" "true"
 rid=$(sed -n 8p <<< "$out" | jq -r '.result.content[0].text' | awk 'NR==1 {print $2}')
-has "dispatch over MCP" "$rid" "^T13-"
+has "dispatch over MCP" "$rid" "^proj-T13-"
 check "unknown method" "$(sed -n 9p <<< "$out" | jq -r '.error.code')" "-32601"
 check "parse error" "$(sed -n 10p <<< "$out" | jq -r '.error.code')" "-32700"
 wait_run "$rid"
@@ -187,16 +187,16 @@ check "init in a subfolder starts a project there" "$(cd "$W/sub-a" && "$A" init
 (cd "$W/deep/x/sub-c" && "$A" init > /dev/null)
 (cd "$W/sub-a/src" && "$A" task add "a task" > /dev/null)
 check "a subfolder project's own state" "$(jq -r '.tasks[0].title' "$W/sub-a/.agents/state/tasks.json")" "a task"
-check "nearest project from below" "$(cd "$W/sub-a/src" && "$A" tasks)" "T1 [todo] a task"
-check "plain subfolder: the parent's project" "$(cd "$W/plain" && "$A" tasks)" "T1 [todo] ws task"
+check "nearest project from below" "$(cd "$W/sub-a/src" && "$A" tasks)" "sub-a-T1 [todo] a task"
+check "plain subfolder: the parent's project" "$(cd "$W/plain" && "$A" tasks)" "ws-T1 [todo] ws task"
 check "a git repository is a boundary" "$(cd "$W/repo-b/lib" && "$A" tasks)" "No open tasks."
 test -e "$W/repo-b/.agents" && fail "reading creates no state" || ok "reading creates no state"
 has "brief without state says so" "$(cd "$W/repo-b" && "$A" brief)" "no orchestration state yet"
 test -e "$W/repo-b/.agents" && fail "brief creates no state" || ok "brief creates no state"
 check "--project by folder name" "$(cd "$W" && "$A" --project sub-c tasks)" "No open tasks."
-check "--project by relative path" "$(cd "$W" && "$A" --project sub-a tasks)" "T1 [todo] a task"
+check "--project by relative path" "$(cd "$W" && "$A" --project sub-a tasks)" "sub-a-T1 [todo] a task"
 (cd "$W" && "$A" --project nosuch tasks 2> /dev/null) && fail "unknown --project refused" || ok "unknown --project refused"
-check "projects lists them" "$(cd "$W" && "$A" projects | tr -s ' ' | tr '\n' '|')" "* $W| $W/sub-a| $W/deep/x/sub-c|"
+check "projects lists them" "$(cd "$W" && "$A" projects | tr -s ' ' | tr '\n' '|')" "* ws $W| sub-a $W/sub-a| sub-c $W/deep/x/sub-c|"
 has "brief lists the subprojects" "$(cd "$W" && "$A" brief)" "$W/deep/x/sub-c"
 has "prompt names the project" "$(cd "$W/sub-a/src" && "$A" prompt)" "use_project.*\"$W/sub-a\""
 # MCP: the server starts in /ws (as when the CLI starts there) and switches projects
@@ -211,10 +211,10 @@ out=$(wmcp "$INIT" \
     "$(call 8 init_project '{}')" \
     "$(call 9 use_project '{"project":"/nonexistent"}')")
 t() { sed -n "${1}p" <<< "$out" | jq -r '.result.content[0].text'; }
-has "list_projects marks the current one" "$(t 2)" "^\* $W\$"
+has "list_projects marks the current one" "$(t 2)" "^\* ws  $W\$"
 has "list_projects finds subprojects" "$(t 2)" "$W/deep/x/sub-c"
 has "project argument by name" "$(t 3)" "a task"
-has "use_project switches" "$(t 4)" "Using project $W/deep/x/sub-c"
+has "use_project switches" "$(t 4)" "Using project sub-c ($W/deep/x/sub-c)"
 check "tasks go to the chosen project" "$(jq -r '.tasks[0].title' "$W/deep/x/sub-c/.agents/state/tasks.json")" "c task"
 check "not to the server's folder" "$(jq '.tasks | length' "$W/.agents/state/tasks.json")" "1"
 has "briefing of the chosen project" "$(t 6)" "briefing: $W/deep/x/sub-c"
@@ -234,6 +234,94 @@ has "dispatch says where" "$(t 3)" "in $W/sub-a"
 for _ in $(seq 100); do [ "$(jq -r .status "$W/sub-a/.agents/runs/$rid.json" 2>/dev/null)" = "done" ] && break; sleep 0.1; done
 check "worker ran in the chosen project" "$(jq -r .status "$W/sub-a/.agents/runs/$rid.json")" "done"
 check "its task moved there" "$(jq -r '.tasks[0].status' "$W/sub-a/.agents/state/tasks.json")" "review"
+
+# --- ids per project ------------------------------------------------------------
+# Every project has an id that prefixes its task, decision and run ids, so several
+# orchestrators never use the same T1
+check "ids of two projects differ" "$(jq -r '.tasks[0].id' "$W/.agents/state/tasks.json") $(jq -r '.tasks[0].id' "$W/sub-a/.agents/state/tasks.json")" "ws-T1 sub-a-T1"
+check "the id is stored" "$(jq -r .prefix "$W/sub-a/.agents/state/tasks.json")" "sub-a"
+check "T1, 1 and ws-T1 are one task" "$(cd "$W" && for r in T1 1 ws-T1 t1 ws-1; do "$A" task show "$r" | head -1; done | sort -u | wc -l | tr -d ' ')" "1"
+(cd "$W" && "$A" task show other-T1 2> "$TMP/err") && fail "an id of an unknown project is refused" || has "an id of an unknown project is refused" "$(cat "$TMP/err")" "belongs to project 'other'"
+(cd "$W" && "$A" task show T9 2> /dev/null) && fail "an unknown task is refused" || ok "an unknown task is refused"
+# the same folder name twice: the second project gets a distinct id
+mkdir -p "$TMP/w2/a/api" "$TMP/w2/b/api" "$TMP/w2/c/api"
+for d in a b c; do (cd "$TMP/w2/$d/api" && "$A" init > /dev/null); done
+check "same folder names get distinct ids" "$(for d in a b c; do jq -r .prefix "$TMP/w2/$d/api/.agents/state/tasks.json"; done | tr '\n' ' ')" "api b-api c-api "
+check "an explicit id" "$(cd "$W/plain" && mkdir -p z && cd z && "$A" init --id my-svc | grep -c 'project id my-svc')" "1"
+(cd "$W/plain/z" && "$A" init --id "Bad Id" 2> /dev/null) && fail "a bad id is refused" || ok "a bad id is refused"
+(cd "$W/plain/z" && "$A" task add "svc task" > /dev/null)
+check "task id of an explicit id" "$(jq -r '.tasks[0].id' "$W/plain/z/.agents/state/tasks.json")" "my-svc-T1"
+# state from before project ids: T1 becomes <id>-T1, and is written with the next change
+L=$TMP/legacy && mkdir -p "$L/.agents/state" "$L/.agents/runs" && git -C "$L" init -q
+cat > "$L/.agents/state/tasks.json" <<'JSON'
+{"version": 1, "next_id": 3, "tasks": [
+ {"id": "T1", "title": "old one", "status": "done", "depends_on": [], "notes": [], "runs": ["T1-20260101-000000-codex"]},
+ {"id": "T2", "title": "old two", "status": "todo", "depends_on": ["T1"], "notes": [], "runs": []}]}
+JSON
+printf '# Decisions\n\nAppend-only. Newest last.\n\n## D1 · 2026-01-01 · Old decision\n\nbody\n' > "$L/.agents/state/decisions.md"
+echo '{"id": "T1-20260101-000000-codex", "task": "T1", "backend": "codex", "model": "", "status": "done", "started": "x"}' > "$L/.agents/runs/T1-20260101-000000-codex.json"
+out=$(cd "$L" && "$A" tasks -s all)
+has "legacy ids are shown with the id" "$out" "legacy-T1 \[done\] old one"
+has "and their dependencies" "$out" "after=legacy-T1"
+has "legacy decisions too" "$(cd "$L" && "$A" decisions)" "## legacy-D1 · 2026-01-01 · Old decision"
+has "legacy runs name the new task id" "$(cd "$L" && "$A" runs)" "task=legacy-T1"
+check "a legacy task is found by its old id" "$(cd "$L" && "$A" task show T2 | head -1)" "legacy-T2 [todo] old two  (after=legacy-T1)"
+check "reading doesn't rewrite the file" "$(jq -r '.tasks[0].id' "$L/.agents/state/tasks.json")" "T1"
+(cd "$L" && "$A" task add "new" > /dev/null)
+check "the next change writes the new ids" "$(jq -r '[.tasks[].id] | join(" ")' "$L/.agents/state/tasks.json")" "legacy-T1 legacy-T2 legacy-T3"
+check "and the id" "$(jq -r .prefix "$L/.agents/state/tasks.json")" "legacy"
+(cd "$L" && "$A" decide "New decision" > /dev/null)
+check "decisions are numbered on" "$(grep -c '^## legacy-D' "$L/.agents/state/decisions.md")" "2"
+# set-id renames tasks, dependencies, decisions and the run files' task; run ids stay
+(cd "$L" && "$A" set-id acme > /dev/null)
+check "set-id renames tasks" "$(jq -r '[.tasks[].id] | join(" ")' "$L/.agents/state/tasks.json")" "acme-T1 acme-T2 acme-T3"
+check "and dependencies" "$(jq -r '.tasks[1].depends_on[0]' "$L/.agents/state/tasks.json")" "acme-T1"
+check "and decisions" "$(grep -c '^## acme-D' "$L/.agents/state/decisions.md")" "2"
+check "and the task of a run" "$(jq -r .task "$L/.agents/runs/T1-20260101-000000-codex.json")" "acme-T1"
+test -f "$L/.agents/runs/T1-20260101-000000-codex.json" && ok "run files keep their names" || fail "run files keep their names"
+(cd "$L" && "$A" set-id api 2> "$TMP/err") && fail "set-id to an id in use is refused" || has "set-id to an id in use is refused" "$(cat "$TMP/err")" "is used by"
+(cd "$L" && "$A" set-id "-x" 2> /dev/null) && fail "set-id with a bad id is refused" || ok "set-id with a bad id is refused"
+# runs of a project carry its id
+cp "$P/.agents/config.json" "$W/.agents/config.json"
+out=$(cd "$W" && "$A" run worker -p "adhoc job")
+has "an ad-hoc run carries the project id" "$out" "^ws-adhoc-"
+# tasks of other projects, by their id, from anywhere
+has "task show routes to the project of the id" "$(cd "$W/plain" && "$A" task show sub-a-T1 | head -1)" "^sub-a-T1 \[review\] a task"
+(cd "$W/plain" && "$A" task set sub-a-T1 -s blocked -m "routed" > /dev/null)
+check "task set routes too" "$(jq -r '.tasks[0].status' "$W/sub-a/.agents/state/tasks.json")" "blocked"
+check "and not to the current project" "$(jq -r '.tasks[0].status' "$W/.agents/state/tasks.json")" "todo"
+(cd "$W/plain" && AGENTS_PROJECT=$W "$A" task show sub-a-T1 2> "$TMP/err") && fail "a pinned project does not route" || has "a pinned project does not route" "$(cat "$TMP/err")" "belongs to project 'sub-a'"
+(cd "$W/sub-a" && "$A" task set ws-T1 -s in_progress > /dev/null)
+check "routing works upwards" "$(jq -r '.tasks[0].status' "$W/.agents/state/tasks.json")" "in_progress"
+(cd "$W/sub-a" && "$A" task set ws-T1 -s todo > /dev/null)
+(cd "$W/sub-a" && "$A" task set sub-a-T1 -s todo > /dev/null)
+# MCP: ids route to their project; set_project_id; use_project by id
+out=$(wmcp "$INIT" \
+    "$(call 2 get_task '{"id":"sub-a-T1"}')" \
+    "$(call 3 update_task '{"id":"sub-a-T1","note":"from ws"}')" \
+    "$(call 4 get_task '{"id":"nosuch-T1"}')" \
+    "$(call 5 use_project '{"project":"sub-a"}')" \
+    "$(call 6 get_task '{"id":"T1"}')" \
+    "$(call 7 get_task '{"id":"ws-T1"}')" \
+    "$(call 8 get_briefing '{}')" \
+    "$(call 9 set_project_id '{"id":"suba"}')" \
+    "$(call 10 get_task '{"id":"1"}')")
+has "MCP get_task routes by the id" "$(t 2)" "sub-a-T1 \[todo\] a task"
+check "MCP update_task routes by the id" "$(jq -r '.tasks[0].notes[-1].text' "$W/sub-a/.agents/state/tasks.json")" "from ws"
+check "an unknown project id is an error" "$(sed -n 4p <<< "$out" | jq -r '.result.isError')" "true"
+has "use_project by id" "$(t 5)" "Using project sub-a"
+has "T1 is the chosen project's" "$(t 6)" "sub-a-T1"
+has "an id of another project still routes" "$(t 7)" "ws-T1"
+has "the briefing says the project id" "$(t 8)" "Project id: sub-a"
+has "set_project_id over MCP" "$(t 9)" "id sub-a -> suba"
+has "the old number works after set-id" "$(t 10)" "suba-T1"
+(cd "$W/sub-a" && "$A" set-id sub-a > /dev/null)
+# Two projects with the same id: ambiguous
+mkdir -p "$W/dup" && (cd "$W/dup" && "$A" init --id sub-a 2> "$TMP/err") && fail "init --id of another project is refused" || has "init --id of another project is refused" "$(cat "$TMP/err")" "is used by"
+cp -r "$W/sub-a/.agents" "$W/dup/.agents"
+out=$(wmcp "$INIT" "$(call 2 get_task '{"id":"sub-a-T1"}')")
+check "ids of two projects with one id are refused" "$(sed -n 2p <<< "$out" | jq -r '.result.isError')" "true"
+has "and the error says so" "$(t 2)" "several projects have the id"
 
 # --- registration in the CLIs' configs ------------------------------------------
 H=$TMP/home && mkdir -p "$H/.claude"

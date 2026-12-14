@@ -70,10 +70,11 @@ AGENTS.md                    instructions for every agent; CLAUDE.md, GEMINI.md 
   state/
     tasks.json               tasks (source of truth)
     tasks.md                 the same, rendered for reading (generated)
-    decisions.md             decisions, append-only (D1, D2, ...)
+    decisions.md             decisions, append-only (parser-D1, parser-D2, ...)
     handoff.md               the note the current orchestrator leaves for the next one
   runs/
     <run>.json  <run>.md     one worker run: status, exit code; prompt and output
+                             (parser-T3-20261214-101500-codex)
 ```
 
 Commit `AGENTS.md`, `.agents/config.json` and `.agents/state/`: then the state also
@@ -82,7 +83,7 @@ is ignored by the `.gitignore` that `init` writes into `.agents/`. Antigravity a
 a workspace's `.agents/` folder (`mcp_config.json`, skills); that's fine, the add-on only
 uses `state/`, `runs/` and `config.json` in it.
 
-A task has an id (`T1`, ...), a title, a status (`todo`, `in_progress`, `blocked`,
+A task has an id (`parser-T1`, ...; see [Ids](#ids-per-project)), a title, a status (`todo`, `in_progress`, `blocked`,
 `review`, `done`, `cancelled`), an owner, a suggested model, the next step, dependencies,
 notes and its runs. Writes take a lock and replace the file atomically, so several
 agents can work at the same time.
@@ -117,11 +118,49 @@ Choosing a project explicitly:
 orchestrator to call `use_project` with it first, so `podman exec -w /workspace/tools/parser`
 or a session started in `/workspace` ends up in the same place.
 
+## Ids per project
+
+Every project has an id, and it prefixes everything the project numbers, so ids from
+several orchestrators never clash:
+
+| | Example |
+|---|---|
+| Task | `parser-T3` |
+| Decision | `parser-D2` |
+| Run | `parser-T3-20261214-101500-codex`, or `parser-adhoc-...` without a task |
+
+The id comes from the project's folder name (`/workspace/tools/Parser` is `parser`) and
+is stored in `.agents/state/tasks.json`, so renaming the folder later changes nothing. If
+a project near it, below the folder two levels up, already has that id (`/w/a/api` and
+`/w/b/api`), the new one gets the parent's name in front (`b-api`), or a number. Choose it
+yourself with `agents init --id NAME` (lowercase letters, digits and dashes, up to 24);
+`agents set-id NAME` or `set_project_id` renames it later, with the tasks and decisions;
+run ids stay as they are.
+
+- **In a project, short forms work:** `T3`, `3` and `parser-T3` are the same task. Tools
+  show the full id, and the orchestrator should use it in handoffs, decisions and what it
+  tells you, so that it stays unambiguous.
+- **An id of another project goes to that project:** `get_task("shop-T3")`,
+  `update_task`, `dispatch` and `get_run` with `shop-...` ids work from any project below
+  the same folders, with no `use_project` first (it looks below the CLI's folder and two
+  folders above the current project). `agents task show shop-T3` does the same. With
+  `AGENTS_PROJECT` set (every worker has it) or `--project`, an id of another project is
+  refused instead, so a worker can't reach into other projects.
+- **`use_project` and `--project` take the id** too, next to a path or a folder name.
+  `list_projects` and `agents projects` show id and folder.
+- **Two projects with one id** (for example a copied `.agents/`) make ids of that
+  project ambiguous; the error tells you, and `set-id` in one of them fixes it.
+- **Older state** (ids `T1`, `D1`, as in the first version of this add-on) is read as
+  `parser-T1`, `parser-D1` and rewritten with the project's next change. Run files keep
+  their names.
+- Workers get `AGENTS_PROJECT_ID` next to `AGENTS_PROJECT`, `AGENTS_TASK` and
+  `AGENTS_RUN_ID`.
+
 ## MCP tools
 
 | Tool | |
 |---|---|
-| `list_projects`, `use_project`, `init_project` | Projects in and below the CLI's folder; switch the session to one; start state in one |
+| `list_projects`, `use_project`, `init_project`, `set_project_id` | Projects (id and folder) in and below the CLI's folder; switch the session to one; start state in one; give a project another id |
 | `get_briefing` | Everything a new orchestrator needs in one text: the handoff, open tasks, running and finished workers, the latest decisions and the aliases |
 | `list_tasks`, `get_task` | Tasks (open ones by default) and one task with notes and runs |
 | `add_task`, `update_task` | Create a task; change status, owner, next step, ... or append a note |
@@ -136,7 +175,7 @@ Notes, decisions and handoffs are signed with the client's name (`claude-code`,
 
 ## Dispatching workers
 
-`dispatch(model, task_id, prompt)` or `agents run MODEL -t T3 [-p "extra instructions"] [--bg]`.
+`dispatch(model, task_id, prompt)` or `agents run MODEL -t parser-T3 [-p "extra instructions"] [--bg]`.
 `MODEL` is an alias from `.agents/config.json` or `backend[:model]`:
 
 | Backend | Runs |
@@ -233,11 +272,12 @@ Every tool has a command, for scripts, for CLIs without MCP and for you:
 
 ```bash
 agents brief                                   # the briefing
-agents projects                                # projects in and below this folder
+agents projects                                # projects (id, folder) in and below this folder
+agents init --id parser; agents set-id parser2  # choose or change the project id
 agents --project parser tasks                  # another project, by folder name or path
 agents tasks [-s all|todo|review|...]          # tasks
 agents task add "Parse the config" -d "..." -n "read spec.md" [--after T1]
-agents task set T3 -s done -m "merged"
+agents task set parser-T3 -s done -m "merged"          # T3 or 3 in this project; shop-T3 routes to shop
 agents decide "Use TOML for config" "JSON has no comments"
 agents handoff write - < notes.md
 agents run cheap -t T3                         # worker in the foreground
@@ -256,6 +296,9 @@ agents runs; agents run-show <run>; agents cancel <run>
   set `AGENTS_PROJECT`). `list_projects` shows which one is current. A subproject that is
   neither a git repository nor has `.agents/state/` belongs to its parent's project: run
   `agents init` in it.
+- **"belongs to project 'x', which is not below here":** the id names a project the server
+  can't find from where it runs. `use_project` it with its path first. **"several projects
+  have the id 'x'":** run `agents set-id` in one of them.
 - **`dispatch` says a CLI is not installed:** its coding-agent add-on is missing or its
   install failed (agent log).
 - **A worker hangs:** `cancel_run` / `agents cancel RUN` stops it; `worker_timeout_minutes`
