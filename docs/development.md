@@ -11,6 +11,7 @@
 | `deploy/quadlet/` | Quadlet templates and `setup.sh` |
 | `deploy/compose/` | Compose files and env examples |
 | `tests/smoke.sh` | Smoke test of an image against the gateway |
+| `tests/orchestrator.sh` | Tests of the orchestrator add-on's `agents` command and MCP server |
 | `tests/matrix.sh` | Tests of the matrix add-on against a mock homeserver (`tests/matrix-mock.py`) |
 | `docs/` | This site (Zensical) |
 
@@ -20,7 +21,7 @@
 weekly and on demand. It smoke-tests each image against the gateway (`tests/smoke.sh`),
 pushes to `ghcr.io/<owner>`, merges multi-arch tags and signs them with cosign (keyless).
 Pull requests build and test without pushing. Its `addons` job runs the add-on tests
-that need no containers (`tests/matrix.sh`).
+that need no containers (`tests/matrix.sh`, `tests/orchestrator.sh`).
 
 `.forgejo/workflows/build.yml` is a manual test build for a Forgejo instance: it builds the
 flavors you pick and can push them to that instance's registry.
@@ -36,6 +37,7 @@ tests/smoke.sh node-utils localhost      # needs Docker
 
 ```bash
 tests/matrix.sh        # matrix add-on; needs bash, curl, jq, python3
+tests/orchestrator.sh  # orchestrator add-on; needs bash, git, jq, python3
 ```
 
 ## Documentation

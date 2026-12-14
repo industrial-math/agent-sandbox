@@ -36,6 +36,7 @@ nav = [
     "addons/claude-code.md",
     "addons/codex.md",
     "addons/antigravity.md",
+    "addons/orchestrator.md",
     "addons/github-app.md",
     "addons/git-remote.md",
     "addons/notify.md",

@@ -15,6 +15,12 @@ model provider.
 | [codex](codex.md) | OpenAI Codex: CLI installed at start, `~/.codex` mounted, OpenAI hosts allowed, Codex's own sandbox off | `--addon codex` | `addons/codex/compose.yaml` |
 | [antigravity](antigravity.md) | Google's Antigravity CLI (`agy`) for Gemini: CLI installed at start, `~/.gemini` mounted, Google's Antigravity, Gemini and sign-in hosts allowed | `--addon antigravity` | `addons/antigravity/compose.yaml` |
 
+## Orchestration
+
+| Add-on | What | Quadlet | Compose |
+|---|---|---|---|
+| [orchestrator](orchestrator.md) | One orchestration state for all coding agents: tasks, decisions and handoff as files in the project, an MCP server (`agents`) registered with Claude Code, Codex and `agy`, and a dispatch wrapper for workers on any of them | `--addon orchestrator` | `addons/orchestrator/compose.yaml` |
+
 ## Git hosting
 
 No credentials are in the container by default: commit inside and push from the host, or

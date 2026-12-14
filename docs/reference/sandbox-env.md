@@ -11,6 +11,7 @@ secrets here. Quadlet: `~agent-sandbox/.config/agent-sandbox/<name>/sandbox.env`
 | `JULIA_PKG_SERVER` | | Regional Julia package server (set it in `gateway.env` too, so it is allowlisted). |
 | `VIRTUAL_DISPLAY` | `1` | `-utils` flavors: `0` turns the virtual display off. |
 | `XVFB_RESOLUTION` | `1920x1080x24` | Size of the virtual display. |
+| `AGENTS_MCP_CLIENTS` | `claude codex agy` | orchestrator add-on: the CLIs its `agents` MCP server is registered with at start, or `none`. |
 | `KEEP_GROUPS` | | `1` keeps the host user's supplementary groups (set by the AMD GPU drop-in for `video`/`render`). |
 
 Any other variable you add is passed to the agent as is. The agent CLI versions are not

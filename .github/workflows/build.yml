@@ -45,6 +45,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: matrix
         run: tests/matrix.sh
+      - name: orchestrator
+        run: tests/orchestrator.sh
 
   gateway:
     needs: versions
