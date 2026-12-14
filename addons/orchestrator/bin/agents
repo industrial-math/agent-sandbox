@@ -12,9 +12,11 @@ reads and writes the same plain files in the project, so any model can take over
     .agents/config.json          model aliases and backend commands (optional)
 
 Commands:
-    agents init                          create .agents/, AGENTS.md, CLAUDE.md/GEMINI.md links
+    agents init                          start a project in the current repository (else folder):
+                                         .agents/, AGENTS.md, CLAUDE.md/GEMINI.md links
     agents brief                         everything a new orchestrator needs, in one text
     agents prompt                        the prompt that makes a CLI take over orchestration
+    agents projects [DIR]                projects with state in and below DIR (* = current)
     agents tasks [-s STATUS]             list tasks
     agents task add TITLE [-d TEXT] [-n NEXT] [--model M] [--after ID...]
     agents task show ID
@@ -32,8 +34,10 @@ Commands:
     agents register [claude] [codex] [agy] [--codex-config FILE]
                                          add the MCP server to those CLIs' configs
 
-The project is AGENTS_PROJECT, else the nearest folder above the current one that has
-.agents/, else the git top level, else the current folder.
+The project is --project (a path, or a project's folder name below the current folder),
+else AGENTS_PROJECT, else the nearest folder at or above the current one that has
+.agents/state/ or is a git repository, else the current folder. The MCP server starts
+from the folder its CLI started in; use_project switches it to another project.
 """
 import argparse
 import contextlib
@@ -107,9 +111,10 @@ MCP server (or the `agents` command), so that any model can take over at any tim
 """
 
 ORCH_PROMPT = """\
-You are taking over as orchestrator of this project. The orchestration state is in \
-.agents/ and shared by every model; your own memory is not the source of truth.
-1. Call the `get_briefing` tool of the `agents` MCP server (or run `agents brief`) and read it.
+You are taking over as orchestrator of the project in {project}. The orchestration state \
+is in its .agents/ folder and shared by every model; your own memory is not the source of truth.
+1. Call the `use_project` tool of the `agents` MCP server with project "{project}", then \
+`get_briefing` (or run `agents --project {project} brief`), and read it.
 2. Continue from the handoff and the open tasks. Route implementation work to workers \
 with `dispatch` (aliases in .agents/config.json) instead of doing it yourself; check \
 runs with `get_run`, review the result, then `update_task`.
@@ -144,27 +149,77 @@ class AgentsError(Exception):
 # ---------------------------------------------------------------------------
 # Project and files
 # ---------------------------------------------------------------------------
-def find_project(start=None):
-    env = os.environ.get("AGENTS_PROJECT")
-    if env:
-        return os.path.abspath(env)
+def find_project(start=None, env=True, state=True):
+    """The project of a folder: AGENTS_PROJECT, else the nearest folder at or above it
+    that has .agents/state/ or is a git repository (.git folder or file), else the
+    folder itself. A git repository is a boundary: a subproject with its own repository
+    never falls through to a parent's .agents/. state=False (for init) looks only for
+    the repository."""
+    if env and os.environ.get("AGENTS_PROJECT"):
+        return os.path.abspath(os.environ["AGENTS_PROJECT"])
     cur = os.path.abspath(start or os.getcwd())
     d = cur
     while True:
-        if os.path.isdir(os.path.join(d, ".agents", "state")):
+        if (state and os.path.isdir(os.path.join(d, ".agents", "state"))) or os.path.exists(os.path.join(d, ".git")):
             return d
         parent = os.path.dirname(d)
         if parent == d:
-            break
+            return cur
         d = parent
-    try:
-        top = subprocess.run(["git", "-C", cur, "rev-parse", "--show-toplevel"],
-                             capture_output=True, text=True, timeout=10)
-        if top.returncode == 0 and top.stdout.strip():
-            return top.stdout.strip()
-    except (OSError, subprocess.SubprocessError):
-        pass
-    return cur
+
+
+SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", ".cache", "target", "build", "dist"}
+
+
+def find_projects(base, depth=4, limit=200):
+    """Folders below base (and base itself) that have .agents/state/, nearest first."""
+    out = []
+    base = os.path.abspath(base)
+    level = [base]
+    for _ in range(depth + 1):
+        nxt = []
+        for d in level:
+            if os.path.isdir(os.path.join(d, ".agents", "state")):
+                out.append(d)
+                if len(out) >= limit:
+                    return out
+            try:
+                entries = sorted(os.scandir(d), key=lambda e: e.name)
+            except OSError:
+                continue
+            for e in entries:
+                if e.name in SKIP_DIRS or e.name.startswith("."):
+                    continue
+                with contextlib.suppress(OSError):
+                    if e.is_dir(follow_symlinks=False):
+                        nxt.append(e.path)
+        level = nxt
+    return out
+
+
+def resolve_project(spec, bases):
+    """A project named by an absolute path, a path relative to one of bases, or the
+    folder name of a project below them."""
+    spec = os.path.expanduser(str(spec).strip())
+    if not spec:
+        raise AgentsError("empty project")
+    if os.path.isabs(spec):
+        if os.path.isdir(spec):
+            return os.path.normpath(spec)
+        raise AgentsError(f"no folder {spec}")
+    for b in bases:
+        cand = os.path.normpath(os.path.join(b, spec))
+        if os.path.isdir(cand):
+            return cand
+    hits = []
+    for b in bases:
+        hits += [d for d in find_projects(b) if os.path.basename(d) == spec or d.endswith(os.sep + spec)]
+    hits = list(dict.fromkeys(hits))
+    if len(hits) == 1:
+        return hits[0]
+    if hits:
+        raise AgentsError(f"'{spec}' names several projects: {', '.join(hits)}; give the path")
+    raise AgentsError(f"no project '{spec}' (looked in {', '.join(bases)}); see list_projects")
 
 
 def atomic_write(path, text):
@@ -478,9 +533,14 @@ def fmt_run(m):
     return s
 
 
-def briefing(store, decisions=5):
-    store.ensure()
+def briefing(store, decisions=5, others=()):
     out = [f"# Orchestration briefing: {store.project}", ""]
+    if not os.path.isdir(store.state):
+        out.append("This folder has no orchestration state yet (.agents/state/). Start it with "
+                   "`init_project` (or `agents init`), or switch with `use_project`.")
+        if others:
+            out += ["", "Projects with state below it:"] + [f"- {d}" for d in others]
+        return "\n".join(out) + "\n"
     instr = [n for n in ("AGENTS.md", "CLAUDE.md", "GEMINI.md") if os.path.exists(os.path.join(store.project, n))]
     out.append("Project instructions: " + (", ".join(instr) if instr else "none (run `agents init`)"))
     out.append(f"State: {os.path.relpath(store.state, store.project)}/ "
@@ -502,6 +562,8 @@ def briefing(store, decisions=5):
     out.append("## Worker aliases (dispatch MODEL)")
     out += [""] + [f"- {k}: {v}" for k, v in cfg["aliases"].items()]
     out += ["", "Backends: claude[:model], codex[:model], gemini|agy[:model]."]
+    if others:
+        out += ["", "## Other projects below this one (switch with use_project)", ""] + [f"- {d}" for d in others]
     return "\n".join(out).rstrip() + "\n"
 
 
@@ -783,8 +845,18 @@ def _p(type_, desc, **kw):
     return dict(type=type_, description=desc, **kw)
 
 
-_PROJECT = _p("string", "Project folder (optional; default: the server's project)")
+_PROJECT = _p("string", "Project for this call only: an absolute path, a path relative to the folder the "
+              "CLI started in, or a project's folder name (list_projects). Default: the one chosen with "
+              "use_project, else the nearest project of the folder the CLI started in.")
 TOOLS = [
+    {"name": "list_projects", "description": "Projects with orchestration state (.agents/state/) in and below the "
+     "folder the CLI started in, and which one the tools use now.",
+     "props": {"under": _p("string", "Look below this folder instead")}, "required": [], "ro": True, "noproj": True},
+    {"name": "use_project", "description": "Switch every following tool call of this session to another project "
+     "(several projects, or subprojects in subfolders). Takes an absolute path, a relative path or a project's "
+     "folder name.", "props": {"project": _p("string", "The project")}, "required": ["project"], "noproj": True},
+    {"name": "init_project", "description": "Start orchestration state in a project: .agents/, AGENTS.md, and "
+     "CLAUDE.md / GEMINI.md linked to it. Existing files stay.", "props": {}, "required": []},
     {"name": "get_briefing", "description": "Start here when you orchestrate. Returns the handoff of the "
      "previous orchestrator, open tasks, running workers, latest decisions and the worker aliases.",
      "props": {}, "required": [], "ro": True},
@@ -837,6 +909,7 @@ TOOLS = [
 class McpServer:
     def __init__(self, project=None):
         self.fixed_project = project
+        self.selected = None   # chosen with use_project, for this session
         self.client = "mcp"
         self.roots = None
         self.client_roots = False
@@ -887,30 +960,62 @@ class McpServer:
             self.pending.append(msg)
         return self.roots
 
-    def store(self, args):
+    def bases(self):
+        """Where relative project names are looked up: the server's folder and the
+        client's roots."""
+        out = [os.getcwd()]
+        if self.client_roots:
+            out += [r for r in self.ask_roots() if os.path.isdir(r)]
+        return list(dict.fromkeys(out))
+
+    def project_dir(self, args):
         if args.get("project"):
-            return Store(os.path.abspath(args["project"]))
+            return resolve_project(args["project"], self.bases())
+        if self.selected:
+            return self.selected
         if self.fixed_project:
-            return Store(self.fixed_project)
-        if os.environ.get("AGENTS_PROJECT"):
-            return Store(find_project())
-        cwd = os.getcwd()
-        found = find_project(cwd)
+            return self.fixed_project
+        found = find_project(os.getcwd(), env=False)
         # A project found from the server's folder wins; otherwise the client's first root
-        if not os.path.isdir(os.path.join(found, ".agents")):
+        if not os.path.isdir(os.path.join(found, ".agents", "state")):
             for root in self.ask_roots():
                 if os.path.isdir(root):
-                    return Store(find_project(root))
-        return Store(found)
+                    return find_project(root, env=False)
+        return found
+
+    def store(self, args):
+        return Store(self.project_dir(args))
 
     def by(self):
         rid = os.environ.get("AGENTS_RUN_ID")
         return f"{self.client} (run {rid})" if rid else self.client
 
+    def others(self, project):
+        return [d for d in find_projects(project) if d != project][:20]
+
     def call(self, name, a):
+        if name == "list_projects":
+            base = resolve_project(a["under"], self.bases()) if a.get("under") else None
+            cur = self.project_dir({})
+            found = []
+            for b in ([base] if base else self.bases() + [cur]):
+                found += find_projects(b)
+            found = list(dict.fromkeys(found))
+            lines = [f"{'* ' if d == cur else '  '}{d}" for d in found]
+            return (f"Current project: {cur}\n\nProjects with orchestration state (* = current):\n"
+                    + ("\n".join(lines) or "  none"))
+        if name == "use_project":
+            d = resolve_project(a["project"], self.bases())
+            self.selected = d
+            note = "" if os.path.isdir(os.path.join(d, ".agents", "state")) else \
+                " It has no orchestration state yet: call init_project to start it."
+            return f"Using project {d} for the rest of this session.{note}"
         s = self.store(a)
+        if name == "init_project":
+            msgs = init_project(s)
+            return f"Project {s.project}:\n" + "\n".join(f"- {m}" for m in msgs)
         if name == "get_briefing":
-            return briefing(s)
+            return briefing(s, others=self.others(s.project))
         if name == "list_tasks":
             st = a.get("status") or "open"
             ts = s.tasks(None if st == "all" else st, a.get("owner"))
@@ -920,7 +1025,7 @@ class McpServer:
         if name == "add_task":
             t = s.add_task(a["title"], a.get("description", ""), a.get("next_step", ""), a.get("model", ""),
                            a.get("depends_on"), by=self.by())
-            return f"Created {fmt_task(t)}"
+            return f"Created {fmt_task(t)}\n(project {s.project})"
         if name == "update_task":
             fields = {k: a.get(k) for k in ("status", "owner", "next_step", "title", "description", "model")}
             t = s.update_task(a["id"], by=self.by(), note=a.get("note"), **fields)
@@ -937,7 +1042,7 @@ class McpServer:
             return "Handoff written to .agents/state/handoff.md."
         if name == "dispatch":
             m = start_run(s, a["model"], a.get("task_id"), a.get("prompt"), background=True, by=self.by())
-            return f"Started {fmt_run(m)}\nCheck it with get_run(run_id=\"{m['id']}\")."
+            return f"Started {fmt_run(m)} in {s.project}\nCheck it with get_run(run_id=\"{m['id']}\")."
         if name == "get_run":
             m = s.run_meta(a["run_id"])
             tail = a.get("tail")
@@ -955,7 +1060,7 @@ class McpServer:
     def tool_list(self):
         out = []
         for t in TOOLS:
-            props = dict(t["props"], project=_PROJECT)
+            props = dict(t["props"]) if t.get("noproj") else dict(t["props"], project=_PROJECT)
             item = {"name": t["name"], "description": t["description"],
                     "inputSchema": {"type": "object", "properties": props, "required": t["required"]}}
             item["annotations"] = {"readOnlyHint": bool(t.get("ro")), "destructiveHint": False}
@@ -1034,6 +1139,7 @@ def main(argv=None):
     sub.add_parser("init")
     sub.add_parser("brief")
     sub.add_parser("prompt")
+    p = sub.add_parser("projects"); p.add_argument("under", nargs="?")
     p = sub.add_parser("tasks"); p.add_argument("-s", "--status", default="open")
     p = sub.add_parser("task"); ts = p.add_subparsers(dest="action", required=True)
     q = ts.add_parser("add"); q.add_argument("title"); q.add_argument("-d", "--description", default="")
@@ -1061,7 +1167,10 @@ def main(argv=None):
         print(__doc__.strip())
         return 0
     if a.project:
-        os.environ["AGENTS_PROJECT"] = os.path.abspath(a.project)
+        try:
+            os.environ["AGENTS_PROJECT"] = resolve_project(a.project, [os.getcwd()])
+        except AgentsError as e:
+            die(str(e))
     if a.cmd == "mcp":
         McpServer(os.environ.get("AGENTS_PROJECT")).serve()
         return 0
@@ -1070,9 +1179,16 @@ def main(argv=None):
             print(m)
         return 0
     if a.cmd == "prompt":
-        print(ORCH_PROMPT)
+        print(ORCH_PROMPT.format(project=find_project()))
         return 0
-    s = Store(find_project())
+    if a.cmd == "projects":
+        base = a.under or os.getcwd()
+        cur = find_project()
+        for d in find_projects(base):
+            print(("* " if d == cur else "  ") + d)
+        return 0
+    # init makes a new project: the current repository or folder, never a parent's project
+    s = Store(find_project(state=a.cmd != "init"))
     by = os.environ.get("AGENTS_BY") or os.environ.get("USER") or "cli"
     try:
         if a.cmd == "init":
@@ -1080,7 +1196,7 @@ def main(argv=None):
                 print(m)
             print(f"Project: {s.project}")
         elif a.cmd == "brief":
-            print(briefing(s), end="")
+            print(briefing(s, others=[d for d in find_projects(s.project) if d != s.project][:20]), end="")
         elif a.cmd == "tasks":
             ts_ = s.tasks(None if a.status == "all" else a.status)
             print("\n".join(fmt_task(t) for t in ts_) or f"No {a.status} tasks.")

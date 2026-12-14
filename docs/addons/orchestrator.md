@@ -55,7 +55,8 @@ cd /workspace/myproject
 agents init
 ```
 
-It creates `.agents/` and `AGENTS.md`, and links `CLAUDE.md` and `GEMINI.md` to
+It starts the project in the current git repository, or in the current folder outside
+one (never in a parent's project). It creates `.agents/` and `AGENTS.md`, and links `CLAUDE.md` and `GEMINI.md` to
 `AGENTS.md` (Codex reads `AGENTS.md` itself). An existing `CLAUDE.md` becomes
 `AGENTS.md`, with an Orchestration section added; an existing `GEMINI.md` is left alone
 and `init` tells you how to link it.
@@ -86,15 +87,41 @@ A task has an id (`T1`, ...), a title, a status (`todo`, `in_progress`, `blocked
 notes and its runs. Writes take a lock and replace the file atomically, so several
 agents can work at the same time.
 
-The project is found from the folder the server or command runs in: the nearest folder
-with `.agents/state/`, else the git top level, else the folder itself. An MCP server
-started outside a project asks its client for its workspace folders (MCP roots).
-`AGENTS_PROJECT` or a tool's `project` argument names it explicitly.
+## Several projects
+
+Each project keeps its own `.agents/`, and projects can sit in subfolders of each other
+(`/workspace` and `/workspace/tools/parser`, say). The project of a folder is the
+nearest folder at or above it that has `.agents/state/` **or is a git repository**. So a
+command in `/workspace/tools/parser/src` uses `parser`'s state, and a repository below
+`/workspace` that has no state yet doesn't fall through to `/workspace`'s. A plain
+subfolder without either belongs to its parent's project. Reading (`brief`, `tasks`,
+`get_briefing`) never creates state; the first write, `init` or `init_project` does.
+
+Choosing a project explicitly:
+
+- **Command:** run it in the project, or `agents --project PATH|NAME ...`, where `NAME` is
+  a project's folder name below the current folder (`agents --project parser tasks`).
+  `agents projects` lists the projects in and below the current folder, `*` marking the
+  one that a command here would use.
+- **MCP:** a server starts with the project of the folder its CLI started in (or, outside
+  any project, the CLI's workspace folders, MCP roots). `list_projects` shows the projects
+  in and below it; `use_project` switches every later call of the session to another one;
+  a tool's `project` argument applies to that call only. Both take an absolute path, a
+  relative path or a project's folder name; a name that fits several projects is refused.
+  `get_briefing` lists the projects below the current one.
+- **Workers** run in their task's project with `AGENTS_PROJECT` set, so the `agents`
+  calls they make, and their own MCP server, stay in that project.
+- **`AGENTS_PROJECT`** pins one project for a command or a whole CLI session.
+
+`agents prompt` names the project of the folder it runs in and tells the new
+orchestrator to call `use_project` with it first, so `podman exec -w /workspace/tools/parser`
+or a session started in `/workspace` ends up in the same place.
 
 ## MCP tools
 
 | Tool | |
 |---|---|
+| `list_projects`, `use_project`, `init_project` | Projects in and below the CLI's folder; switch the session to one; start state in one |
 | `get_briefing` | Everything a new orchestrator needs in one text: the handoff, open tasks, running and finished workers, the latest decisions and the aliases |
 | `list_tasks`, `get_task` | Tasks (open ones by default) and one task with notes and runs |
 | `add_task`, `update_task` | Create a task; change status, owner, next step, ... or append a note |
@@ -195,7 +222,8 @@ codex "$(agents prompt)"
 agy        # then paste the output of `agents prompt`
 ```
 
-`agents prompt` tells the model to call `get_briefing`, continue from the handoff,
+`agents prompt` tells the model to switch to the project of the folder it runs in
+(`use_project`), call `get_briefing`, continue from the handoff,
 dispatch instead of implementing, record decisions and write a handoff before it stops.
 The same rules are in the sandbox's environment notes, so every CLI here knows them.
 
@@ -205,6 +233,8 @@ Every tool has a command, for scripts, for CLIs without MCP and for you:
 
 ```bash
 agents brief                                   # the briefing
+agents projects                                # projects in and below this folder
+agents --project parser tasks                  # another project, by folder name or path
 agents tasks [-s all|todo|review|...]          # tasks
 agents task add "Parse the config" -d "..." -n "read spec.md" [--after T1]
 agents task set T3 -s done -m "merged"
@@ -221,9 +251,11 @@ agents runs; agents run-show <run>; agents cancel <run>
   `agents register claude` (or `agy`, or `codex`) as `agent` after fixing it. If your Codex
   release ignores servers in `/etc/codex/config.toml`, add it to your own config:
   `codex mcp add agents -- agents mcp`.
-- **The tools work on the wrong project:** the server runs in the folder its CLI was
-  started in. Start the CLI in the project, or pass `project` to the tool, or set
-  `AGENTS_PROJECT`.
+- **The tools work on the wrong project:** the server starts with the project of the
+  folder its CLI was started in. Call `use_project` (or start the CLI in the project, or
+  set `AGENTS_PROJECT`). `list_projects` shows which one is current. A subproject that is
+  neither a git repository nor has `.agents/state/` belongs to its parent's project: run
+  `agents init` in it.
 - **`dispatch` says a CLI is not installed:** its coding-agent add-on is missing or its
   install failed (agent log).
 - **A worker hangs:** `cancel_run` / `agents cancel RUN` stops it; `worker_timeout_minutes`
