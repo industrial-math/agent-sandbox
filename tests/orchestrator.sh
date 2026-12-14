@@ -231,7 +231,7 @@ cp "$P/.agents/config.json" "$W/sub-a/.agents/config.json"
 out=$(wmcp "$INIT" "$(call 2 use_project '{"project":"sub-a"}')" "$(call 3 dispatch '{"model":"worker","task_id":"T1"}')")
 rid=$(t 3 | awk 'NR==1 {print $2}')
 has "dispatch says where" "$(t 3)" "in $W/sub-a"
-for _ in $(seq 100); do [ "$(jq -r .status "$W/sub-a/.agents/runs/$rid.json" 2>/dev/null)" = done ] && break; sleep 0.1; done
+for _ in $(seq 100); do [ "$(jq -r .status "$W/sub-a/.agents/runs/$rid.json" 2>/dev/null)" = "done" ] && break; sleep 0.1; done
 check "worker ran in the chosen project" "$(jq -r .status "$W/sub-a/.agents/runs/$rid.json")" "done"
 check "its task moved there" "$(jq -r '.tasks[0].status' "$W/sub-a/.agents/state/tasks.json")" "review"
 
