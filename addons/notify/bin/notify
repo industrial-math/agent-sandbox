@@ -5,13 +5,22 @@
 #   notify --hook        Claude Code hook: reads the hook's JSON from stdin
 #   notify --test        send a test message
 #
+# In a worker of the orchestrator add-on (AGENTS_RUN_ID set) the hook does nothing and
+# the command refuses: only the orchestrator notifies the user.
+#
 # Services (NOTIFY_SERVICE): ntfy, gotify, discord, slack, webhook. Settings come from
 # the mounted env file (NOTIFY_ENV_FILE, default /run/agent-sandbox/addons/notify.env),
 # parsed, not sourced.
 set -euo pipefail
 
+if [ -n "${AGENTS_RUN_ID:-}" ]; then
+    case " $* " in *" --hook "*) cat > /dev/null; exit 0 ;; esac
+    echo "notify: this is a worker run by the orchestrator (AGENTS_RUN_ID=$AGENTS_RUN_ID): don't notify the user; put it in your final report" >&2
+    exit 1
+fi
+
 ENV_FILE=${NOTIFY_ENV_FILE:-/run/agent-sandbox/addons/notify.env}
-usage() { sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; }
 die() { echo "notify: $*" >&2; exit 1; }
 
 NOTIFY_SERVICE= NOTIFY_URL= NOTIFY_TOKEN= NOTIFY_TITLE=

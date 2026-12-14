@@ -42,11 +42,17 @@ its reports. Both can run together.
     seconds for your message in `MATRIX_LISTEN_ROOMS` (reports and questions), or for a
     Matrix reply to one of its own messages in any room, and wakes Claude with it, even
     when the session is idle (see [Several sessions](#several-sessions-and-replies)). Typing a prompt in the terminal ends
-    the wait. Uses Claude Code's `asyncRewake` hooks; in `claude -p` runs the wait ends
-    with the run.
+    the wait. Uses Claude Code's `asyncRewake` hooks. A `claude -p` run waits for this hook
+    before it exits, so a scripted run can take up to `MATRIX_LISTEN_TIMEOUT` to end;
+    shorten it, or leave out `listen`, if you script `claude -p`.
   - `start`: a new session started: posted to notices.
 
   The default is `notification stop listen`.
+- **Workers of the [orchestrator](orchestrator.md) add-on stay off Matrix.** In a worker
+  that `agents` dispatched (`AGENTS_RUN_ID` is set), the hooks do nothing (no report,
+  no listener, so `claude -p` exits when the worker is done), and `matrix send`, `ask`,
+  `read` and `note` refuse; `matrix notes` still works. Only the orchestrator talks to
+  you, from the workers' reports.
 - Rooms must be **unencrypted**: `matrix` talks to the plain client-server API with
   `curl` and can't do end-to-end encryption. Use private, invite-only rooms, ideally on
   your own homeserver. `matrix --test` warns about an encrypted room.

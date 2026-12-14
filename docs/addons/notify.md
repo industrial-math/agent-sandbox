@@ -15,6 +15,9 @@ any URL that takes a JSON POST.
   - `notification` (default): Claude is waiting for a permission or, after a minute
     idle, for your input. Sent with high priority.
   - `stop`: Claude finished a turn. Chatty in interactive use, handy for long runs.
+- Workers of the [orchestrator](orchestrator.md) add-on (`AGENTS_RUN_ID` set) send
+  nothing: the hook does nothing there and the `notify` command refuses. Only the
+  orchestrator notifies you.
 - The gateway reads the same file and allowlists the host of `NOTIFY_URL`. For a server
   on your LAN or tailnet, set `NOTIFY_PRIVATE_IP` to its address.
 

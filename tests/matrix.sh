@@ -148,5 +148,21 @@ post "$NOTES" "thanks" "$ev_note" > /dev/null
 wait $p1
 check "a reply to a note doesn't wake its author" "$(cat "$TMP/rc-sa")" 0
 
+# A worker of the orchestrator add-on (AGENTS_RUN_ID) never talks to the user: its Stop
+# posts nothing, its listener returns at once (claude -p can exit), its commands refuse
+before=$(curl -s "$HS/test/sent" | jq length)
+start=$SECONDS
+check "a worker's stop doesn't wake" "$(AGENTS_RUN_ID=T1-run stop w1 "a reply")" 0
+check "a worker's listener returns at once" "$(( SECONDS - start < 3 ))" 1
+for ev in Stop Notification SessionStart; do
+    AGENTS_RUN_ID=T1-run "$M" --hook <<< "{\"hook_event_name\":\"$ev\",\"session_id\":\"w1\",\"source\":\"startup\"}"
+done
+check "a worker's hooks post nothing" "$(curl -s "$HS/test/sent" | jq length)" "$before"
+for c in send ask read note; do
+    AGENTS_RUN_ID=T1-run "$M" "$c" "x" 2> /dev/null && fail "a worker can't $c" || ok "a worker can't $c"
+done
+check "a worker still reads the notes" "$(AGENTS_RUN_ID=T1-run "$M" notes -n 1 >/dev/null && echo ok)" ok
+check "and posted nothing" "$(curl -s "$HS/test/sent" | jq length)" "$before"
+
 echo
 [ "$fails" = 0 ] && echo "All matrix tests passed." || { echo "$fails matrix test(s) failed."; exit 1; }

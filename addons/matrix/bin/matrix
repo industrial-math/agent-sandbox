@@ -11,6 +11,9 @@
 #   matrix --test                                 join the rooms, post a test message
 #   matrix --hook | --hook-listen                 Claude Code hooks (JSON on stdin)
 #
+# In a worker of the orchestrator add-on (AGENTS_RUN_ID set) the hooks do nothing and
+# send, ask, read and note refuse: only the orchestrator talks to the user.
+#
 # ROOM is a purpose (questions, reports, notices, or any MATRIX_ROOM_<NAME> in the
 # settings) or a room ID / alias. Defaults: send: notices, ask: questions. Only messages
 # from MATRIX_ALLOWED_USERS are read, except in the notes room (MATRIX_ROOM_NOTES): a
@@ -25,7 +28,7 @@ STATE=${MATRIX_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/agent-sandbox/ma
 MARK=org.industrial_math.agent_sandbox
 SESSION=${CLAUDE_CODE_SESSION_ID:-}
 INSTANCE=${MATRIX_INSTANCE:-${HOSTNAME:-$(cat /etc/hostname 2>/dev/null || echo sandbox)}}
-usage() { sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'; }
 die() { echo "matrix: $*" >&2; exit 1; }
 
 # ---------------------------------------------------------------------------
@@ -474,9 +477,15 @@ listener_file() {
     printf '%s/listener-%s' "$STATE" "${s//[^A-Za-z0-9_-]/_}"
 }
 
+# Workers that the orchestrator add-on dispatches (`agents run` / dispatch) have
+# AGENTS_RUN_ID set: only the orchestrator talks to the user, so their hooks do nothing
+# (no finish report, no hour-long listener that keeps `claude -p` from exiting).
+is_worker() { [ -n "${AGENTS_RUN_ID:-}" ]; }
+
 hook() {
     # A hook must never get in Claude's way: any failure ends quietly.
     trap 'exit 0' EXIT
+    is_worker && exit 0
     exec 2>/dev/null
     load_settings
     local input event project title msg type
@@ -512,6 +521,7 @@ hook() {
 # session or a prompt typed in the terminal ends it quietly.
 hook_listen() {
     trap 'exit 0' EXIT
+    is_worker && exit 0
     exec 3>&2 2>/dev/null
     load_settings
     [ "$ALLOWED" != "[]" ] || exit 0
@@ -556,6 +566,13 @@ hook_listen() {
     exit 2
 }
 
+# A worker reports to its orchestrator, not to the user; it can still read the notes
+case "${1:-}" in
+    send|ask|read|note)
+        if is_worker; then
+            die "this is a worker run by the orchestrator (AGENTS_RUN_ID=$AGENTS_RUN_ID): don't contact the user; put it in your final report"
+        fi ;;
+esac
 case "${1:-}" in
     send)          shift; load_settings; cmd_send "$@" ;;
     ask)           shift; load_settings; cmd_ask "$@" ;;

@@ -74,7 +74,8 @@ cat > "$P/.agents/config.json" <<'JSON'
 {
   "aliases": {"worker": "fake:m1", "argy": "fakearg"},
   "backends": {
-    "fake":    {"command": ["sh", "-c", "echo model=$1; echo task=$AGENTS_TASK; cat", "fake"], "model_args": ["{model}"]},
+    "fake":    {"command": ["sh", "-c", "echo model=$1; echo task=$AGENTS_TASK; echo run=$AGENTS_RUN_ID; cat", "fake"], "model_args": ["{model}"]},
+    "slow":    {"command": ["sh", "-c", "sleep 300 # agents-test-$1; echo never", "slow"], "model_args": ["{model}"]},
     "fakearg": {"command": ["printf", "%s\\n", "{prompt}"]},
     "broken":  {"command": ["sh", "-c", "echo oops; exit 3"]}
   }
@@ -87,6 +88,8 @@ o=$(cat "$P/.agents/runs/$rid.md")
 has "model args" "$o" "model=m1"
 has "AGENTS_TASK in the worker" "$o" "task=T1"
 has "prompt on stdin" "$o" "Task T1: Write parser"
+has "AGENTS_RUN_ID marks the worker" "$o" "run=$rid"
+has "workers are told not to contact the user" "$o" "Don't contact the user"
 has "orchestrator's instructions" "$o" "Be quick"
 check "task to review" "$(jq -r '.tasks[0].status' "$P/.agents/state/tasks.json")" "review"
 check "owner set" "$(jq -r '.tasks[0].owner' "$P/.agents/state/tasks.json")" "fake:m1"
@@ -106,6 +109,25 @@ check "background run ends" "$(jq -r .status "$P/.agents/runs/$rid.json")" "done
 jq '.status = "running" | .pid = 999999' "$P/.agents/runs/$rid.json" > "$TMP/r" && mv "$TMP/r" "$P/.agents/runs/$rid.json"
 has "dead worker shows as lost" "$("$A" run-show "$rid")" "\[lost\]"
 
+# Cancel: the CLI and what it started end, the task goes back to todo
+out=$("$A" run slow:cancelme -t T4 --bg); rid=$(awk '{print $1}' <<< "$out")
+for _ in $(seq 50); do pgrep -f "agents-test-cancelme" > /dev/null && break; sleep 0.1; done
+has "cancel" "$("$A" cancel "$rid")" "\[cancelled\]"
+sleep 0.3
+pgrep -f "agents-test-cancelme" > /dev/null && fail "cancel ends the CLI's processes" || ok "cancel ends the CLI's processes"
+check "cancelled task back to todo" "$(jq -r '.tasks[] | select(.id == "T4") | .status' "$P/.agents/state/tasks.json")" "todo"
+"$A" cancel "$rid" 2> /dev/null && fail "cancel of a finished run refused" || ok "cancel of a finished run refused"
+# Timeout: a worker that never exits (as claude -p did with the matrix listener)
+jq '.worker_timeout_minutes = 0.02' "$P/.agents/config.json" > "$TMP/c" && mv "$TMP/c" "$P/.agents/config.json"
+start=$SECONDS
+"$A" run slow:hangs -t T5 > /dev/null 2>&1 && fail "a timed-out run exits non-zero" || ok "a timed-out run exits non-zero"
+check "the timeout ends it" "$(( SECONDS - start < 10 ))" 1
+rid=$(jq -r '.tasks[] | select(.id == "T5") | .runs[-1]' "$P/.agents/state/tasks.json")
+check "run status timeout" "$(jq -r .status "$P/.agents/runs/$rid.json")" "timeout"
+check "timed-out task blocked" "$(jq -r '.tasks[] | select(.id == "T5") | .status' "$P/.agents/state/tasks.json")" "blocked"
+pgrep -f "agents-test-hangs" > /dev/null && fail "timeout ends the CLI's processes" || ok "timeout ends the CLI's processes"
+jq 'del(.worker_timeout_minutes)' "$P/.agents/config.json" > "$TMP/c" && mv "$TMP/c" "$P/.agents/config.json"
+
 # --- MCP server -----------------------------------------------------------------
 mcp() {   # mcp JSON-LINES...: the server's answers, one per line
     printf '%s\n' "$@" | (cd "$P/sub" && "$A" mcp)
@@ -120,7 +142,7 @@ check "initialize: server name" "$(head -1 <<< "$out" | jq -r .result.serverInfo
 check "initialize: protocol echoed" "$(head -1 <<< "$out" | jq -r .result.protocolVersion)" "2025-06-18"
 check "no answer to notifications" "$(wc -l <<< "$out" | tr -d ' ')" "2"
 tools=$(sed -n 2p <<< "$out" | jq -r '[.result.tools[].name] | join(" ")')
-check "tools" "$tools" "get_briefing list_tasks get_task add_task update_task add_decision list_decisions read_handoff write_handoff dispatch get_run list_runs"
+check "tools" "$tools" "get_briefing list_tasks get_task add_task update_task add_decision list_decisions read_handoff write_handoff dispatch get_run cancel_run list_runs"
 out=$(mcp "$INIT" \
     "$(call 2 add_task '{"title":"From MCP","next_step":"go"}')" \
     "$(call 3 update_task '{"id":"T13","status":"done","note":"finished"}')" \

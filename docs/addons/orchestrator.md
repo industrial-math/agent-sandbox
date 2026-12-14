@@ -102,6 +102,7 @@ started outside a project asks its client for its workspace folders (MCP roots).
 | `read_handoff`, `write_handoff` | The handoff note |
 | `dispatch` | Start a worker in the background on a task and/or a prompt |
 | `get_run`, `list_runs` | A run's status and the end of its output; all runs |
+| `cancel_run` | Stop a running worker and everything it started; its task goes back to `todo` |
 
 Notes, decisions and handoffs are signed with the client's name (`claude-code`,
 `codex-mcp-client`, ...), so you can see which model wrote what.
@@ -123,8 +124,29 @@ report. `AGENTS_PROJECT`, `AGENTS_TASK` and `AGENTS_RUN_ID` are set in its envir
 Its output goes to `.agents/runs/<run>.md`. The task moves to `in_progress` when the worker
 starts, to `review` when it exits with 0 and to `blocked` otherwise; the orchestrator
 reviews the result and sets `done`. `dispatch` always runs in the background (MCP tool
-calls time out); `get_run` shows how far it is. A worker that died without recording its
-end, for example on a container restart, shows as `lost`.
+calls time out); `get_run` shows how far it is.
+
+The CLI runs in a process group of its own. `cancel_run` (or `agents cancel RUN`) ends it
+with everything it started; the run shows as `cancelled` and its task goes back to
+`todo`. A worker that runs longer than `worker_timeout_minutes` in `.agents/config.json`
+(120 by default, `0` for no limit) is stopped the same way; the run shows as `timeout` and
+its task as `blocked`. A worker that died without recording its end, for example on a
+container restart, shows as `lost`.
+
+### Workers don't talk to you
+
+Only the orchestrator talks to you. `AGENTS_RUN_ID` marks a worker's whole process tree,
+and the add-ons that reach you respect it:
+
+- [matrix](matrix.md): the Claude Code hooks do nothing in a worker (no finish report, and
+  no listener waiting up to an hour for your reply, which would keep `claude -p` from
+  exiting). `matrix send`, `ask`, `read` and `note` refuse; `matrix notes` still works.
+- [notify](notify.md): the hook does nothing and the `notify` command refuses.
+- The worker prompt tells the worker to put everything into its final report instead.
+
+The sandbox installs no hooks for Codex or `agy`, so their workers had nothing to skip.
+Hooks or notifications of your own (in `~/.claude/settings.json`, Codex's `notify`
+setting, ...) also run in workers; check `AGENTS_RUN_ID` in them to keep them quiet.
 
 The workers run with their CLI's permission checks off, like `claude
 --dangerously-skip-permissions` in this sandbox: the container and its gateway are the
@@ -140,6 +162,7 @@ Aliases and backends can be changed per project:
     "planner": "claude:opus",
     "reviewer": "gemini"
   },
+  "worker_timeout_minutes": 120,
   "backends": {
     "claude": { "command": ["claude", "-p", "--dangerously-skip-permissions"], "model_args": ["--model", "{model}"] }
   }
@@ -188,7 +211,7 @@ agents task set T3 -s done -m "merged"
 agents decide "Use TOML for config" "JSON has no comments"
 agents handoff write - < notes.md
 agents run cheap -t T3                         # worker in the foreground
-agents runs; agents run-show <run>
+agents runs; agents run-show <run>; agents cancel <run>
 ```
 
 ## Troubleshooting
@@ -203,4 +226,6 @@ agents runs; agents run-show <run>
   `AGENTS_PROJECT`.
 - **`dispatch` says a CLI is not installed:** its coding-agent add-on is missing or its
   install failed (agent log).
-- **A worker hangs:** it's a normal process (`ps`, `kill`); its run then shows as `lost`.
+- **A worker hangs:** `cancel_run` / `agents cancel RUN` stops it; `worker_timeout_minutes`
+  stops it anyway after two hours by default. If a Claude worker never exits, look for a
+  hook of your own that waits: hooks in `claude -p` keep the run alive until they end.

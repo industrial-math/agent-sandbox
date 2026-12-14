@@ -14,4 +14,5 @@ When you orchestrate: start with `get_briefing`, route work instead of doing it
 record decisions with `add_decision`, and call `write_handoff` before you stop, so
 that any other model can take over. A new project starts with `agents init`
 (AGENTS.md, with CLAUDE.md and GEMINI.md linked to it). When you are a worker
-(`AGENTS_RUN_ID` is set), do the task you were given and don't change task status.
+(`AGENTS_RUN_ID` is set), do the task you were given, don't change task status and
+don't contact the user (matrix, notify): everything goes into your final report.
