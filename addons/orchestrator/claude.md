@@ -14,11 +14,14 @@ project of the folder the CLI started in; `list_projects` shows the others and
 `use_project` switches to one. Every project has an id that prefixes its task, decision and run ids (`parser-T3`,
 `parser-D2`), so ids of several projects never clash; always write the full id in
 handoffs and to the user. An id of another project works in any tool and goes to that
-project. When you orchestrate: start with `get_briefing`, route work instead of doing it
-(`dispatch` a task to an alias from `.agents/config.json` or to `claude[:model]`,
-`codex[:model]`, `gemini[:model]`), review finished runs and set the task to done,
-record decisions with `add_decision`, and call `write_handoff` before you stop, so
-that any other model can take over. A new project starts with `agents init`
+project. When you orchestrate: start with `get_briefing` and follow the checklist at its end,
+route work instead of doing it (`dispatch` a task to an alias from `.agents/config.json`
+or to `claude[:model]`, `codex[:model]`, `gemini[:model]`), review finished runs and set
+the task to done, record decisions with `add_decision`, and call `write_handoff` before
+you stop, so that any other model can take over. You are told when a worker ends,
+fails, is lost or still runs after a while: these worker events come after the results
+of the `agents` tools and, in Claude Code, from hooks that also wake you when you have
+stopped; handle them first. `wait_runs` waits for the next one; don't poll `get_run`. A new project starts with `agents init`
 (AGENTS.md, with CLAUDE.md and GEMINI.md linked to it). When you are a worker
 (`AGENTS_RUN_ID` is set), do the task you were given, don't change task status and
 don't contact the user (matrix, notify): everything goes into your final report.

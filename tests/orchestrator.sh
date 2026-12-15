@@ -142,7 +142,7 @@ check "initialize: server name" "$(head -1 <<< "$out" | jq -r .result.serverInfo
 check "initialize: protocol echoed" "$(head -1 <<< "$out" | jq -r .result.protocolVersion)" "2025-06-18"
 check "no answer to notifications" "$(wc -l <<< "$out" | tr -d ' ')" "2"
 tools=$(sed -n 2p <<< "$out" | jq -r '[.result.tools[].name] | join(" ")')
-check "tools" "$tools" "list_projects use_project init_project set_project_id get_briefing list_tasks get_task add_task update_task add_decision list_decisions read_handoff write_handoff dispatch get_run cancel_run list_runs"
+check "tools" "$tools" "list_projects use_project init_project set_project_id get_briefing list_tasks get_task add_task update_task add_decision list_decisions read_handoff write_handoff dispatch get_run cancel_run list_runs wait_runs"
 out=$(mcp "$INIT" \
     "$(call 2 add_task '{"title":"From MCP","next_step":"go"}')" \
     "$(call 3 update_task '{"id":"T13","status":"done","note":"finished"}')" \
@@ -322,6 +322,142 @@ cp -r "$W/sub-a/.agents" "$W/dup/.agents"
 out=$(wmcp "$INIT" "$(call 2 get_task '{"id":"sub-a-T1"}')")
 check "ids of two projects with one id are refused" "$(sed -n 2p <<< "$out" | jq -r '.result.isError')" "true"
 has "and the error says so" "$(t 2)" "several projects have the id"
+
+# --- worker events: the orchestrator is told, it doesn't have to ask --------------
+E=$TMP/ev && mkdir -p "$E" && git -C "$E" init -q
+(cd "$E" && "$A" init --id ev > /dev/null)
+cat > "$E/.agents/config.json" <<'JSON'
+{
+  "aliases": {"worker": "fake"},
+  "backends": {
+    "fake":   {"command": ["sh", "-c", "echo did it; echo https://github.com/o/r/pull/7; cat > /dev/null"]},
+    "slow":   {"command": ["sh", "-c", "sleep 300 # agents-test-$1", "slow"], "model_args": ["{model}"]},
+    "nap":    {"command": ["sh", "-c", "sleep 2; echo napped"]},
+    "broken": {"command": ["sh", "-c", "echo oops; exit 3"]}
+  }
+}
+JSON
+ev() { (cd "$E" && "$A" "$@"); }
+evmcp() { printf '%s\n' "$@" | (cd "$E" && "$A" mcp); }
+wait_ev() { local i; for i in $(seq 100); do [ "$(jq -r .status "$E/.agents/runs/$1.json")" != running ] && return 0; sleep 0.1; done; }
+for n in 1 2 3 4 5 6; do ev task add "task $n" > /dev/null; done
+check "no events yet" "$(ev events)" "No worker events."
+ev run worker -t T1 > /dev/null
+ev run broken -t T2 > /dev/null
+out=$(ev events --peek)
+has "a finished run is an event" "$out" "run ev-T1-.* finished after 0 min, task ev-T1"
+has "the event says what to do next" "$out" "Next: review it"
+has "a failed run is an event" "$out" "FAILED (exit 3).*task ev-T2"
+has "the event quotes the last line" "$out" 'last line: "oops"'
+has "events list what needs attention" "$out" "needs attention: ev-T1 is in review"
+has "and blocked tasks" "$out" "needs attention: ev-T2 is blocked"
+has "--peek keeps them" "$(ev events)" "FAILED"
+check "shown events are not shown again" "$(ev events)" "No worker events."
+# A lost worker (wrapper killed): an event, and its task is blocked instead of in_progress forever
+out=$(ev run slow:lostone -t T3 --bg); rid=$(awk '{print $1}' <<< "$out")
+for _ in $(seq 50); do [ -e "$E/.agents/runs/$rid.alive" ] && break; sleep 0.1; done
+test -e "$E/.agents/runs/$rid.alive" && ok "the wrapper writes a heartbeat" || fail "the wrapper writes a heartbeat"
+kill -9 "$(jq -r .pid "$E/.agents/runs/$rid.json")"; sleep 0.3
+pkill -f "agents-test-lostone"
+has "a killed wrapper is lost" "$(ev events)" "run $rid .* LOST .*its process is gone"
+check "the lost run's task is blocked" "$(jq -r '.tasks[2].status' "$E/.agents/state/tasks.json")" "blocked"
+# A stale heartbeat (container restart: the pid may belong to someone else now)
+out=$(ev run slow:stale -t T4 --bg); rid=$(awk '{print $1}' <<< "$out")
+for _ in $(seq 50); do [ -e "$E/.agents/runs/$rid.alive" ] && break; sleep 0.1; done
+touch -d '-10 minutes' "$E/.agents/runs/$rid.alive"
+has "a stale heartbeat is lost" "$(ev runs)" "$rid \[lost\]"
+has "with the reason" "$(ev events)" "no heartbeat for"
+kill "$(jq -r .pid "$E/.agents/runs/$rid.json")" 2> /dev/null; sleep 0.5; pkill -f "agents-test-stale"
+# A run that never started
+jq -n '{id: "ev-adhoc-20200101-000000-fake", task: null, backend: "fake", model: "", spec: "fake",
+        status: "running", started: "2020-01-01T00:00:00+00:00", pid: null, output: "x"}' > "$E/.agents/runs/ev-adhoc-20200101-000000-fake.json"
+has "a run that never started is lost" "$(ev events)" "LOST .*it never started"
+# Check-ins for long runs, once per interval
+jq '.worker_checkin_minutes = 0.001' "$E/.agents/config.json" > "$TMP/c" && mv "$TMP/c" "$E/.agents/config.json"
+out=$(ev run slow:checkin -t T5 --bg); rid=$(awk '{print $1}' <<< "$out")
+sleep 0.5
+has "a long run checks in" "$(ev events)" "run $rid .* is still running"
+jq 'del(.worker_checkin_minutes)' "$E/.agents/config.json" > "$TMP/c" && mv "$TMP/c" "$E/.agents/config.json"
+# Guards: no second worker on a task, no done while its worker runs
+ev run worker -t T5 2> "$TMP/err" > /dev/null && fail "a second worker on a task is refused" || has "a second worker on a task is refused" "$(cat "$TMP/err")" "already has a running worker"
+ev task set T5 -s "done" 2> "$TMP/err" > /dev/null && fail "done while a worker runs is refused" || has "done while a worker runs is refused" "$(cat "$TMP/err")" "still has a running worker"
+ev cancel "$rid" > /dev/null
+has "a cancel is an event too" "$(ev events)" "run $rid .* was cancelled"
+# The PR check is a reminder, not a gate
+has "done reminds of the PR description" "$(ev task set T1 -s "done")" "github.com/o/r/pull/7 has a description"
+check "and the task is done" "$(jq -r '.tasks[0].status' "$E/.agents/state/tasks.json")" "done"
+# An earlier run doesn't move a task that was dispatched again: the first run of T7
+# "dies" while the second one is the task's latest
+ev task add "redo" > /dev/null
+ev run worker -t T7 > /dev/null; first=$(jq -r '.tasks[6].runs[0]' "$E/.agents/state/tasks.json")
+ev task set T7 -s todo > /dev/null; ev run broken -t T7 > /dev/null
+jq '.status = "running" | .pid = 999999' "$E/.agents/runs/$first.json" > "$TMP/r" && mv "$TMP/r" "$E/.agents/runs/$first.json"
+ev task set T7 -s in_progress > /dev/null
+ev runs > /dev/null
+check "an earlier run leaves the task alone" "$(jq -r '.tasks[6].status' "$E/.agents/state/tasks.json")" "in_progress"
+has "and only adds a note" "$(jq -r '.tasks[6].notes[-1].text' "$E/.agents/state/tasks.json")" "the task stays in_progress"
+ev events > /dev/null
+# The briefing: running workers and what needs attention first, the checklist last
+out=$(ev run slow:brief -t T6 --bg); rid=$(awk '{print $1}' <<< "$out")
+b=$(ev brief)
+has "brief: running workers" "$b" "## Running workers (1)"
+has "brief: with their age" "$b" "$rid (slow:brief, task ev-T6) running for 0 min"
+has "brief: needs attention" "$b" "## Needs your attention"
+has "brief: an in_progress task without a worker" "$b" "ev-T7 is in_progress, but no worker runs it"
+has "brief: the checklist" "$b" "## Orchestrator checklist"
+before=$(grep -n "## Running workers" <<< "$b" | cut -d: -f1); after=$(grep -n "^# Handoff" <<< "$b" | cut -d: -f1)
+check "brief: workers before the handoff" "$(( before < after ))" 1
+has "the takeover prompt has the checklist" "$(ev prompt)" "Orchestrator checklist"
+ev cancel "$rid" > /dev/null
+# MCP: events come with every tool result, once; wait_runs waits for the next one
+ev events > /dev/null
+ev task add "mcp task" > /dev/null
+out=$(evmcp "$INIT" \
+    "$(call 2 dispatch '{"model":"nap","task_id":"T8"}')" \
+    "$(call 3 wait_runs '{"timeout_seconds":20}')" \
+    "$(call 4 list_tasks '{}')")
+t() { sed -n "${1}p" <<< "$out" | jq -r '.result.content[0].text'; }
+has "dispatch says an event will come" "$(t 2)" "You get an event when it ends"
+has "wait_runs returns when the run ends" "$(t 3)" "run ev-T8-.* finished"
+has "wait_runs says what needs attention" "$(t 3)" "needs attention: ev-T8 is in review"
+if grep -q "Worker events" <<< "$(t 4)"; then fail "an event is shown once"; else ok "an event is shown once"; fi
+ev run broken -t T8 > /dev/null 2>&1
+out=$(evmcp "$INIT" "$(call 2 list_tasks '{}')" "$(call 3 list_tasks '{}')")
+has "a new event comes with the next tool result" "$(t 2)" "Worker events"
+has "with the run" "$(t 2)" "FAILED (exit 3).*task ev-T8"
+if grep -q "Worker events" <<< "$(t 3)"; then fail "and only once"; else ok "and only once"; fi
+out=$(evmcp "$INIT" "$(call 2 wait_runs '{"timeout_seconds":5}')")
+has "wait_runs without workers returns at once" "$(t 2)" "No worker is running"
+out=$(AGENTS_RUN_ID=x evmcp "$INIT" "$(call 2 wait_runs '{}')")
+check "workers can't wait_runs" "$(sed -n 2p <<< "$out" | jq -r .result.isError)" "true"
+# Claude Code hooks
+hk() { (cd "$E" && "$A" hook "$@"); }
+hin() { jq -nc --arg e "$1" --arg c "$E" --arg t "${2:-Bash}" '{hook_event_name: $e, cwd: $c, session_id: "s1", tool_name: $t, source: "compact"}'; }
+ev run broken -t T8 > /dev/null 2>&1
+out=$(hin PostToolUse | hk)
+check "PostToolUse hook adds the events" "$(jq -r .hookSpecificOutput.hookEventName <<< "$out")" "PostToolUse"
+has "as additional context" "$(jq -r .hookSpecificOutput.additionalContext <<< "$out")" "FAILED (exit 3)"
+check "nothing new, nothing added" "$(hin PostToolUse | hk)" ""
+ev run broken -t T8 > /dev/null 2>&1
+check "the agents tools are left to the MCP server" "$(hin PostToolUse mcp__agents__list_tasks | hk)" ""
+check "a worker's hooks do nothing" "$(hin UserPromptSubmit | AGENTS_RUN_ID=x "$A" hook)" ""
+has "UserPromptSubmit hook adds the events" "$(hin UserPromptSubmit | hk | jq -r .hookSpecificOutput.additionalContext)" "FAILED"
+out=$(hin SessionStart | hk | jq -r .hookSpecificOutput.additionalContext)
+has "SessionStart: what runs" "$out" "ev ($E): 0 worker(s) running"
+has "SessionStart after a compaction: the checklist" "$out" "Orchestrator checklist"
+check "hooks outside a project do nothing" "$(jq -nc --arg c "$TMP" '{hook_event_name: "UserPromptSubmit", cwd: $c}' | (cd "$TMP" && "$A" hook))" ""
+# The Stop listener: nothing running, it ends at once; else it wakes Claude with the next event
+start=$SECONDS; hin Stop | hk --wait; code=$?
+check "Stop listener without workers ends at once" "$code $(( SECONDS - start < 3 ))" "0 1"
+ev run nap -t T8 --bg > /dev/null
+hin Stop | hk --wait 2> "$TMP/wake"; code=$?
+check "Stop listener wakes Claude (exit 2)" "$code" "2"
+has "with the event" "$(cat "$TMP/wake")" "run ev-T8-.* finished"
+ev run slow:listen -t T6 --bg > /dev/null; rid=$(jq -r '.tasks[5].runs[-1]' "$E/.agents/state/tasks.json")
+(hin Stop | hk --wait 2> /dev/null; echo "$?" > "$TMP/code") &
+sleep 1; hin UserPromptSubmit | hk > /dev/null; sleep 2.5
+check "a prompt typed in the terminal ends the listener quietly" "$(cat "$TMP/code" 2> /dev/null)" "0"
+ev cancel "$rid" > /dev/null
 
 # --- registration in the CLIs' configs ------------------------------------------
 H=$TMP/home && mkdir -p "$H/.claude"
