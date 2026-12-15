@@ -6,7 +6,8 @@
 #   matrix read [-r ROOM] [-w SECONDS]            new messages from the user, all rooms
 #                                                 but notes
 #   matrix note MESSAGE...                        add a note to the notes room
-#   matrix notes [-n N | --all] [-s TEXT]         the notes room's history, every sender
+#   matrix notes [-n N | N | --all] [-s TEXT]     the notes room's latest notes (10; -n N
+#                                                 for the last N), every sender
 #   matrix rooms                                  the configured rooms
 #   matrix --test                                 join the rooms, post a test message
 #   matrix --hook | --hook-listen                 Claude Code hooks (JSON on stdin)
@@ -28,7 +29,7 @@ STATE=${MATRIX_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/agent-sandbox/ma
 MARK=org.industrial_math.agent_sandbox
 SESSION=${CLAUDE_CODE_SESSION_ID:-}
 INSTANCE=${MATRIX_INSTANCE:-${HOSTNAME:-$(cat /etc/hostname 2>/dev/null || echo sandbox)}}
-usage() { sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; }
 die() { echo "matrix: $*" >&2; exit 1; }
 
 # ---------------------------------------------------------------------------
@@ -404,12 +405,14 @@ cmd_note() {
 }
 
 # The notes room's history, oldest first, from every sender (you, the user, other
-# agents): paged backwards with /messages until N notes. Reading it marks nothing.
+# agents): paged backwards with /messages until N notes (and one more, to tell whether
+# there are older ones). Reading it marks nothing.
 cmd_notes() {
-    local n=50 search="" id from="" out filter all="[]" chunk q
+    local n=10 search="" id from="" out filter all="[]" chunk q
     while [ $# -gt 0 ]; do
         case "$1" in
-            -n)           n=${2:?-n needs a number}; shift 2 ;;
+            -n|--last)    n=${2:?-n needs a number}; shift 2 ;;
+            [0-9]*)       n=$1; shift ;;
             --all)        n=100000; shift ;;
             -s|--search)  search=${2:?-s needs text}; shift 2 ;;
             *)            usage >&2; exit 2 ;;
@@ -428,12 +431,14 @@ cmd_notes() {
             | select($s == "" or ((.content.body | ascii_downcase) | contains($s)))]' <<< "$out")
         all=$(jq -c --argjson c "$chunk" '. + $c' <<< "$all")
         from=$(jq -r '.end // empty' <<< "$out")
-        [ -n "$from" ] && [ "$(jq length <<< "$all")" -lt "$n" ] \
+        [ -n "$from" ] && [ "$(jq length <<< "$all")" -le "$n" ] \
             && [ "$(jq '.chunk | length' <<< "$out")" -gt 0 ] || break
     done
     jq -r --argjson n "$n" '.[:$n] | reverse | .[]
         | "[\(.origin_server_ts / 1000 | strftime("%Y-%m-%d %H:%M"))] \(.sender):\n\(.content.body)\n"' <<< "$all"
     [ "$(jq length <<< "$all")" -gt 0 ] || echo "(no notes${search:+ matching '$search'})"
+    [ "$(jq length <<< "$all")" -le "$n" ] \
+        || echo "(the last $n notes; older ones: matrix notes -n N, --all, -s TEXT)" >&2
 }
 
 cmd_rooms() {

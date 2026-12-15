@@ -11,7 +11,7 @@ its final message goes to the reports room, and your reply there wakes it up aga
 | questions | `matrix ask` (Claude waits for your answer), permission prompts |
 | reports | Claude's final message whenever it finishes a turn |
 | notices | Progress and status (`matrix send`), session start |
-| notes | A library of notes shared with you and other agents: Claude reads its whole history with `matrix notes` and adds with `matrix note`; it never wakes Claude |
+| notes | A library of notes shared with you and other agents: Claude reads the latest notes with `matrix notes` (`-n N` for the last N) and adds with `matrix note`; it never wakes Claude |
 | your own | Any `MATRIX_ROOM_<NAME>`, used with `matrix send -r <name>` |
 
 Rooms you don't set use `MATRIX_ROOM_DEFAULT`, so one room is enough to start with.
@@ -114,7 +114,8 @@ matrix ask "Keep the Python 3.9 shim?"                 # questions; prints your 
 matrix ask -w 540 "Small or full dataset?"             # wait longer than MATRIX_ASK_WAIT
 matrix read                                            # your new messages, all rooms
 matrix read -r questions -w 300                        # wait for one in a room
-matrix notes                                           # the notes room, last 50, oldest first
+matrix notes                                           # the notes room, last 10, oldest first
+matrix notes -n 3                                      # only the last 3 notes
 matrix notes --all -s quota                            # whole history, matching "quota"
 matrix note "Cluster quota resets on Mondays"          # add a note
 matrix rooms                                           # the configured rooms
@@ -127,8 +128,9 @@ results and pointers that you, Claude and other agents want to keep. Several san
 can share one notes room, each with its own bot account invited.
 
 - `matrix notes` reads its history on demand, from **every** sender (you, other agents,
-  itself), oldest first: the last 50 notes, `-n N` for more, `--all` for everything,
-  `-s TEXT` to search. Edits show as the original message.
+  itself), oldest first: the last 10 notes, `-n N` (or `--last N`) for the last N,
+  `--all` for everything, `-s TEXT` to search. When older notes exist, it says so on
+  stderr. Edits show as the original message.
 - Nothing there wakes Claude or appears in `matrix read`, even if the room is listed in
   `MATRIX_LISTEN_ROOMS` or shares an ID with another purpose's room. So give it a room of
   its own.
