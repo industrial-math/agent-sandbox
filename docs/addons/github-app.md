@@ -122,9 +122,18 @@ other user-only endpoints answer "Resource not accessible by integration".
 | `GITHUB_APP_PERMISSIONS` | Narrow tokens to these permissions, e.g. `contents:write,pull_requests:write` |
 | `GITHUB_APP_AUTHOR_NAME`, `GITHUB_APP_AUTHOR_EMAIL` | Commit identity (default: the App's bot user) |
 | `GITHUB_APP_HOST`, `GITHUB_APP_API_URL` | GitHub Enterprise Server only |
+| `GITHUB_APP_LOGS_HOST` | Hosts for GitHub Actions logs (preset in the example, see below) |
 
 The file holds no secret and is only mounted into the gateway, which also allowlists
-`GITHUB_APP_HOST` from it (github.com is on the base list anyway).
+`GITHUB_APP_HOST` and `GITHUB_APP_LOGS_HOST` from it (github.com is on the base list anyway).
+
+GitHub serves Actions logs (`gh run view --log`, `--log-failed`) by redirecting to its
+Azure storage accounts `productionresultssaN.blob.core.windows.net`. The example file
+lists them by name (N = 0-19, 30-49, 100-199, from GitHub's meta API, `domains.actions_inbound`);
+copy those `GITHUB_APP_LOGS_HOST` lines into an existing `github-app.env` and restart the
+gateway. `*.blob.core.windows.net` is deliberately not used: it would also allow every
+Azure storage account anyone can create, a way to upload data out of the sandbox. If GitHub
+adds storage accounts, add them to `GITHUB_APP_LOGS_HOST`.
 
 ## With git-remote
 
