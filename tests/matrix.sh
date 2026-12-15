@@ -100,11 +100,15 @@ check "read skips the notes room" "$("$M" read)" "(no new messages)"
 "$M" read -r notes > /dev/null 2>&1 && fail "read -r notes points to matrix notes" || ok "read -r notes points to matrix notes"
 notes=$("$M" notes)
 check "notes lists every sender, oldest first" "$(grep -o '@[a-z0-9]*:test' <<< "$notes" | tr '\n' ' ')" "@bot:test @bot:test @user:test @agent2:test @user:test "
-check "notes -n keeps the newest" "$("$M" notes -n 1 | sed -n 2p)" "another note"
+check "notes -n keeps the newest" "$("$M" notes -n 1 2>/dev/null | sed -n 2p)" "another note"
 check "notes -s searches" "$("$M" notes -s QUOTA | sed -n 2p)" "Cluster quota resets on Mondays"
 for i in $(seq 120); do post "$NOTES" "bulk $i" > /dev/null; done
 check "notes --all pages through the whole history" "$("$M" notes --all | grep -c '^bulk ')" 120
-check "notes shows 50 by default" "$("$M" notes | grep -c '^\[')" 50
+check "notes shows 10 by default" "$("$M" notes 2>/dev/null | grep -c '^\[')" 10
+check "notes -n 5 shows the last 5" "$("$M" notes -n 5 2>/dev/null | grep '^bulk ' | tr '\n' ' ')" "bulk 116 bulk 117 bulk 118 bulk 119 bulk 120 "
+check "notes N and --last N are -n N" "$("$M" notes 3 2>/dev/null | grep -c '^\['),$("$M" notes --last 2 2>/dev/null | grep -c '^\[')" "3,2"
+check "notes says when there are older ones" "$("$M" notes -n 5 2>&1 >/dev/null)" "(the last 5 notes; older ones: matrix notes -n N, --all, -s TEXT)"
+check "notes is quiet when it shows everything" "$("$M" notes --all 2>&1 >/dev/null; "$M" notes -s 'quota resets' 2>&1 >/dev/null)" ""
 
 # Matrix replies wake only the session whose message they answer, in any room, and
 # carry the message replied to. Several sessions (and instances) listen at once.
@@ -161,7 +165,7 @@ check "a worker's hooks post nothing" "$(curl -s "$HS/test/sent" | jq length)" "
 for c in send ask read note; do
     AGENTS_RUN_ID=T1-run "$M" "$c" "x" 2> /dev/null && fail "a worker can't $c" || ok "a worker can't $c"
 done
-check "a worker still reads the notes" "$(AGENTS_RUN_ID=T1-run "$M" notes -n 1 >/dev/null && echo ok)" ok
+check "a worker still reads the notes" "$(AGENTS_RUN_ID=T1-run "$M" notes -n 1 >/dev/null 2>&1 && echo ok)" ok
 check "and posted nothing" "$(curl -s "$HS/test/sent" | jq length)" "$before"
 
 echo
