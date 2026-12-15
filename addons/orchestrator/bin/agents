@@ -9,6 +9,7 @@ reads and writes the same plain files in the project, so any model can take over
     .agents/state/decisions.md   decisions, append-only
     .agents/state/handoff.md     what the current orchestrator leaves for the next one
     .agents/runs/<id>.json|.md   one dispatched worker run: metadata and its output
+    .agents/runs/events.jsonl    worker events (a run ended, was lost, is still running)
     .agents/config.json          model aliases and backend commands (optional)
 
 Commands:
@@ -32,6 +33,9 @@ Commands:
     agents runs [-t ID]                  list runs
     agents run-show RUN [--tail N]       a run's status and output
     agents cancel RUN                    stop a running worker
+    agents events [--peek]               new worker events (--peek: don't mark them as seen)
+    agents wait [-t SECONDS]             wait for the next worker event (default 600 s)
+    agents hook [--wait]                 Claude Code hooks: pass worker events to the orchestrator
     agents mcp                           the MCP server (stdio), for every CLI
     agents register [claude] [codex] [agy] [--codex-config FILE]
                                          add the MCP server to those CLIs' configs
@@ -55,7 +59,7 @@ import sys
 import tempfile
 import time
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 STATUSES = ("todo", "in_progress", "blocked", "review", "done", "cancelled")
 OPEN = ("todo", "in_progress", "blocked", "review")
 SERVER_NAME = "agents"
@@ -85,8 +89,35 @@ DEFAULT_CONFIG = {
         "reviewer": "claude:opus",
     },
     "worker_timeout_minutes": 120,
+    "worker_checkin_minutes": 30,
     "backends": {},
 }
+
+# A worker's wrapper touches .agents/runs/<run>.alive this often; a run whose heartbeat
+# is older than STALE_SECONDS is lost (a frozen wrapper, or a container restart that
+# gave its pid to another process). A run without pid or heartbeat after START_GRACE
+# seconds never started.
+HEARTBEAT_SECONDS = 15
+STALE_SECONDS = 180
+START_GRACE = 60
+
+# The orchestrator's checklist: in the takeover prompt, the briefing, AGENTS.md and the
+# context the Claude Code hooks add after a compaction.
+ORCH_CHECKLIST = """\
+Orchestrator checklist, every turn:
+1. Worker events first. They are appended to the results of the `agents` tools, added \
+by hooks, or wake you up; `wait_runs` waits for the next one. Never assume that a worker \
+is still running or has finished: the events and `list_runs` say so.
+2. Every finished run: read it (`get_run`), review the result, then `update_task`: done, \
+or dispatch a fix with what is wrong, or blocked with the reason. No task stays in review.
+3. Failed, timed-out or lost runs: find out why (`get_run`), then re-dispatch, split the \
+task, or ask the user. A task in_progress without a running worker needs a decision too.
+4. Before you set a task done: its result is checked (tests, a review run), and a pull \
+request it opened has a description (what, why, how it was tested).
+5. Route work with `dispatch` instead of doing it; record decisions with `add_decision`.
+6. Before you end your turn: tell the user which workers still run. You are told when \
+they end (Claude Code wakes you; elsewhere call `wait_runs`). Before you stop \
+orchestrating: `write_handoff`."""
 
 AGENTS_MD = """\
 # Project instructions
@@ -108,6 +139,8 @@ MCP server (or the `agents` command), so that any model can take over at any tim
 - Route work, don't do it: create tasks, `dispatch` them to the aliases in
   `.agents/config.json`, check the runs, review, mark tasks done.
 - Record every decision that a later orchestrator must not undo with `add_decision`.
+- Worker events (a run ended, failed, was lost, still runs) come with the `agents`
+  tools' results; handle them first. `wait_runs` waits for the next one.
 - Your own memory or notes system is a cache. If it disagrees with `.agents/state/`,
   the files win.
 """
@@ -122,7 +155,9 @@ with `dispatch` (aliases in .agents/config.json) instead of doing it yourself; c
 runs with `get_run`, review the result, then `update_task`. Ids are per project \
 (parser-T3); write them in full.
 3. Record decisions with `add_decision`.
-4. Before you stop, call `write_handoff` with where things stand and what comes next."""
+4. Before you stop, call `write_handoff` with where things stand and what comes next.
+
+""" + ORCH_CHECKLIST
 
 WORKER_PROMPT = """\
 You are a worker agent in {project}. Do this task, completely, in this repository.
@@ -132,7 +167,8 @@ Task {id}: {title}
 Rules: the project's instructions are in AGENTS.md. Don't change task status or \
 .agents/state/ yourself; the orchestrator reviews your work. Don't contact the user \
 (matrix, notify): the orchestrator does that, from your report. If you're blocked, say \
-why and stop. End your reply with a short report: what you did, the files you \
+why and stop. If you open a pull request, give it a full description (what, why, how \
+you tested it) and put its URL in your report. End your reply with a short report: what you did, the files you \
 changed, how you checked it, and open questions."""
 
 
@@ -364,6 +400,8 @@ class Store:
         self.decisions = os.path.join(self.state, "decisions.md")
         self.handoff = os.path.join(self.state, "handoff.md")
         self.config_file = os.path.join(self.dir, "config.json")
+        self.events = os.path.join(self.runs, "events.jsonl")
+        self.cursor = os.path.join(self.runs, "events.cursor")
         self._prefix = None
 
     def prefix(self):
@@ -407,9 +445,22 @@ class Store:
             finally:
                 fcntl.flock(f, fcntl.LOCK_UN)
 
+    @contextlib.contextmanager
+    def runs_lock(self):
+        """Guards run files and the event log (a lock of its own: update_task takes the
+        state lock, and flock doesn't nest)."""
+        os.makedirs(self.runs, exist_ok=True)
+        with open(os.path.join(self.runs, ".lock"), "a") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(f, fcntl.LOCK_UN)
+
     def config(self):
         cfg = {"aliases": dict(DEFAULT_CONFIG["aliases"]), "backends": {},
-               "worker_timeout_minutes": DEFAULT_CONFIG["worker_timeout_minutes"]}
+               "worker_timeout_minutes": DEFAULT_CONFIG["worker_timeout_minutes"],
+               "worker_checkin_minutes": DEFAULT_CONFIG["worker_checkin_minutes"]}
         if os.path.exists(self.config_file):
             try:
                 with open(self.config_file) as f:
@@ -418,11 +469,12 @@ class Store:
                 raise AgentsError(f"{self.config_file}: {e}")
             cfg["aliases"].update(user.get("aliases") or {})
             cfg["backends"].update(user.get("backends") or {})
-            if "worker_timeout_minutes" in user:
-                try:
-                    cfg["worker_timeout_minutes"] = float(user["worker_timeout_minutes"] or 0)
-                except (TypeError, ValueError):
-                    raise AgentsError(f"{self.config_file}: worker_timeout_minutes must be a number")
+            for key in ("worker_timeout_minutes", "worker_checkin_minutes"):
+                if key in user:
+                    try:
+                        cfg[key] = float(user[key] or 0)
+                    except (TypeError, ValueError):
+                        raise AgentsError(f"{self.config_file}: {key} must be a number")
         return cfg
 
     # -- tasks ---------------------------------------------------------------
@@ -497,6 +549,11 @@ class Store:
 
     def update_task(self, tid, by="", note=None, **fields):
         self.ensure()
+        if fields.get("status") == "done":
+            busy = [r for r in self.task(tid).get("runs", []) if self._run_running(r)]
+            if busy:
+                raise AgentsError(f"{tid} still has a running worker ({', '.join(busy)}): wait for it "
+                                  "(wait_runs) or cancel_run it before you set the task done")
         with self.lock():
             data = self._load_tasks()
             t = self._find(data, tid)
@@ -599,7 +656,7 @@ class Store:
             atomic_write(self.handoff, head + body)
 
     # -- runs ----------------------------------------------------------------
-    def run_meta(self, rid):
+    def _read_meta(self, rid):
         path = os.path.join(self.runs, f"{rid}.json")
         try:
             with open(path) as f:
@@ -608,11 +665,152 @@ class Store:
             raise AgentsError(f"no run {rid}")
         if re.fullmatch(r"[Tt]\d+", str(meta.get("task") or "")):
             meta["task"] = f"{self.prefix()}-T{int(meta['task'][1:])}"
-        if meta.get("status") == "running" and meta.get("pid") and not pid_alive(meta["pid"]):
-            # The worker died without recording its end (container restart, kill -9)
-            meta.update(status="lost", ended=now())
-            atomic_write(path, json.dumps(meta, indent=2) + "\n")
         return meta
+
+    def heartbeat_file(self, rid):
+        return os.path.join(self.runs, f"{rid}.alive")
+
+    def _dead_reason(self, meta):
+        """Why a run that says running is dead, or None while it lives."""
+        try:
+            beat = os.stat(self.heartbeat_file(meta["id"])).st_mtime
+        except OSError:
+            beat = None
+        if meta.get("pid") and not pid_alive(meta["pid"]):
+            return "its process is gone"
+        if beat is not None and time.time() - beat > STALE_SECONDS:
+            return f"no heartbeat for {int(time.time() - beat)} s"
+        if not meta.get("pid") and beat is None and age_seconds(meta.get("started")) > START_GRACE:
+            return "it never started"
+        return None
+
+    def run_meta(self, rid):
+        meta = self._read_meta(rid)
+        if meta.get("status") == "running" and self._dead_reason(meta):
+            meta = self._mark_lost(rid)
+        return meta
+
+    def _run_running(self, rid):
+        with contextlib.suppress(AgentsError, ValueError, OSError):
+            return self.run_meta(rid).get("status") == "running"
+        return False
+
+    def _mark_lost(self, rid):
+        """The worker died without recording its end (container restart, kill -9, a
+        frozen wrapper): the run is lost, the orchestrator gets an event, the task is
+        blocked."""
+        with self.runs_lock():
+            meta = self._read_meta(rid)
+            why = self._dead_reason(meta) if meta.get("status") == "running" else None
+            if why:
+                meta.update(status="lost", ended=now(), lost_reason=why)
+                self.save_run(meta)
+                self._append_event(run_event(meta, "lost", why))
+        if why:
+            with contextlib.suppress(OSError):
+                os.unlink(self.heartbeat_file(rid))
+            self.settle_task(meta)
+        return meta
+
+    def settle_task(self, meta):
+        """Moves a run's task along when the run has ended. Only the task's latest run
+        does: an earlier one (cancelled, then dispatched again) leaves just a note, and so
+        does any run of a task that is done or cancelled already."""
+        tid, rid, status = meta.get("task"), meta["id"], meta["status"]
+        if not tid:
+            return
+        try:
+            t = self.task(tid)
+        except AgentsError:
+            return
+        by = f"run {rid}"
+        if (t.get("runs") or [None])[-1] != rid or t.get("status") in ("done", "cancelled"):
+            self.update_task(tid, by=by, note=f"run {rid} ended ({status}); the task stays {t['status']}")
+            return
+        tail = self.run_output(rid, tail=1).strip()[:200]
+        code = meta.get("exit_code")
+        if status == "done":
+            self.update_task(tid, by=by, status="review", note=f"run {rid} finished; output in {meta['output']}")
+        elif status == "cancelled":
+            self.update_task(tid, by=by, status="todo", note=f"run {rid} was cancelled")
+        elif status == "lost":
+            self.update_task(tid, by=by, status="blocked",
+                             note=f"run {rid} was lost ({meta.get('lost_reason') or 'the worker died'}): it "
+                                  "ended without a report, e.g. on a container restart")
+        else:
+            self.update_task(tid, by=by, status="blocked",
+                             note=f"run {rid} {'timed out' if status == 'timeout' else 'failed'} (exit {code}): {tail}")
+
+    # -- worker events: pushed to the orchestrator, not left to its initiative ----
+    def _append_event(self, ev):
+        """Call with runs_lock held."""
+        os.makedirs(self.runs, exist_ok=True)
+        with open(self.events, "a") as f:
+            f.write(json.dumps(ev, ensure_ascii=False) + "\n")
+
+    def _cursor(self):
+        try:
+            with open(self.cursor) as f:
+                return int(f.read().strip() or 0)
+        except (OSError, ValueError):
+            return 0
+
+    def has_events(self):
+        """Cheap: are there events nobody has been shown yet?"""
+        try:
+            return os.path.getsize(self.events) > self._cursor()
+        except OSError:
+            return False
+
+    def take_events(self, consume=True):
+        """The events since the orchestrator last saw them; consume marks them as seen.
+        One cursor per project: there is one orchestrator, and it doesn't matter through
+        which way (tool result, hook, wait_runs, briefing) it learns of an event."""
+        if not os.path.exists(self.events):
+            return []
+        with self.runs_lock():
+            pos = self._cursor()
+            with open(self.events, "rb") as f:
+                size = f.seek(0, os.SEEK_END)
+                if size < pos:   # the log was replaced
+                    pos = 0
+                f.seek(pos)
+                raw = f.read()
+            # Only whole lines; a partly written one waits for the next time
+            raw = raw[:raw.rfind(b"\n") + 1]
+            out = []
+            for line in raw.decode("utf-8", "replace").splitlines():
+                with contextlib.suppress(ValueError):
+                    out.append(json.loads(line))
+            if consume and raw:
+                atomic_write(self.cursor, f"{pos + len(raw)}\n")
+            return out
+
+    def sweep(self):
+        """Looks at every running run: a dead one becomes lost (with an event), and one
+        that runs longer than worker_checkin_minutes gets a check-in event, once per
+        interval. Returns the runs that still run."""
+        running = [m for m in self.runs_list() if m["status"] == "running"]
+        try:
+            every = float(self.config()["worker_checkin_minutes"] or 0)
+        except AgentsError:
+            every = 0
+        if every <= 0:
+            return running
+        for m in running:
+            due = int(age_seconds(m.get("started")) / 60 // every)
+            if due <= int(m.get("checkins") or 0):
+                continue
+            with self.runs_lock():
+                cur = self._read_meta(m["id"])
+                if cur.get("status") == "running" and due > int(cur.get("checkins") or 0):
+                    cur["checkins"] = due
+                    self.save_run(cur)
+                    size = 0
+                    with contextlib.suppress(OSError):
+                        size = os.path.getsize(os.path.join(self.runs, f"{m['id']}.md"))
+                    self._append_event(run_event(cur, "checkin", f"output so far: {size} bytes"))
+        return running
 
     def save_run(self, meta):
         atomic_write(os.path.join(self.runs, f"{meta['id']}.json"), json.dumps(meta, indent=2) + "\n")
@@ -656,6 +854,107 @@ def pid_alive(pid):
             return f.read().split(")")[-1].split()[0] != "Z"
     except OSError:
         return True
+
+
+def age_seconds(stamp):
+    """Seconds since an ISO time from now(); 0 if it can't be read."""
+    try:
+        return max(0.0, (dt.datetime.now(dt.timezone.utc) - dt.datetime.fromisoformat(stamp)).total_seconds())
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def run_event(meta, kind, detail=""):
+    """An event for the orchestrator: kind is the run's end status (done, failed,
+    timeout, cancelled, lost) or checkin (still running)."""
+    return {"at": now(), "kind": kind, "run": meta["id"], "task": meta.get("task"),
+            "worker": meta["backend"] + (f":{meta['model']}" if meta.get("model") else ""),
+            "exit_code": meta.get("exit_code"), "minutes": round(age_seconds(meta.get("started")) / 60),
+            "detail": detail}
+
+
+EVENT_NEXT = {
+    "done": "review it: get_run, then update_task (done, or dispatch a fix)",
+    "failed": "get_run to see why, then re-dispatch, split the task or ask the user",
+    "timeout": "get_run to see how far it got, then re-dispatch (smaller) or ask the user",
+    "lost": "the worker died without a report: get_run, then re-dispatch or ask the user",
+    "cancelled": "the task is back to todo",
+    "checkin": "get_run if it looks stuck; cancel_run stops it",
+}
+
+
+def fmt_event(ev):
+    head = {"done": "finished", "failed": f"FAILED (exit {ev.get('exit_code')})", "timeout": "TIMED OUT",
+            "lost": "LOST", "cancelled": "was cancelled",
+            "checkin": "is still running"}.get(ev["kind"], ev["kind"])
+    s = f"{str(ev.get('at', ''))[11:16]} run {ev['run']} ({ev.get('worker', '')}) {head} after {ev.get('minutes', 0)} min"
+    if ev.get("task"):
+        s += f", task {ev['task']}"
+    if ev.get("detail"):
+        s += f"; {ev['detail']}"
+    nxt = EVENT_NEXT.get(ev["kind"])
+    return s + (f". Next: {nxt}." if nxt else ".")
+
+
+def attention(store, running=None):
+    """What the orchestrator has to look at now, worked out from the state, so that a
+    weaker model doesn't have to notice it itself."""
+    if running is None:
+        running = [m for m in store.runs_list() if m["status"] == "running"]
+    busy = {m.get("task") for m in running}
+    tasks = store.tasks()
+    done = {t["id"] for t in tasks if t.get("status") == "done"}
+    items, ready = [], []
+    for t in tasks:
+        st, last = t.get("status"), (t.get("runs") or [""])[-1]
+        if st == "review":
+            items.append(f"{t['id']} is in review: read run {last or '(none)'} with get_run, then set it done "
+                         "or dispatch a fix")
+        elif st == "blocked":
+            note = (t.get("notes") or [{}])[-1].get("text", "")[:160]
+            items.append(f"{t['id']} is blocked{': ' + note if note else ''}. Re-dispatch, split it or ask the user")
+        elif st == "in_progress" and t["id"] not in busy:
+            items.append(f"{t['id']} is in_progress, but no worker runs it: dispatch it or set it back to todo")
+        elif st == "todo" and all(d in done for d in t.get("depends_on", [])):
+            ready.append(t["id"])
+    if ready:
+        items.append("ready to dispatch: " + ", ".join(ready[:10]) + (" ..." if len(ready) > 10 else ""))
+    return items
+
+
+def fmt_running(m):
+    return (f"{m['id']} ({m['backend']}{':' + m['model'] if m.get('model') else ''}"
+            f"{', task ' + m['task'] if m.get('task') else ''}) running for "
+            f"{round(age_seconds(m.get('started')) / 60)} min")
+
+
+def digest(stores, consume=True, always=False):
+    """The new worker events of these projects as one text for the orchestrator, with
+    what still runs and needs attention; empty without events unless always."""
+    parts = []
+    for st in stores:
+        if not os.path.isdir(st.state):
+            continue
+        running = st.sweep()
+        evs = st.take_events(consume)
+        if not evs and not always:
+            continue
+        lines = [f"- {fmt_event(e)}" for e in evs]
+        lines += [f"- still running: {fmt_running(m)}" for m in running]
+        if evs:
+            lines += [f"- needs attention: {a}" for a in attention(st, running)]
+        if lines:
+            parts.append((st, lines, bool(evs)))
+    if not parts:
+        return ""
+    many = len(parts) > 1
+    out = ["Worker events (new since you last looked; handle them before anything else):"
+           if any(p[2] for p in parts) else "No new worker events."]
+    for st, lines, _ in parts:
+        if many:
+            out.append(f"Project {st.prefix()} ({st.project}):")
+        out += lines
+    return "\n".join(out)
 
 
 def render_tasks_md(tasks):
@@ -711,7 +1010,7 @@ def fmt_run(m):
     return s
 
 
-def briefing(store, decisions=5, others=()):
+def briefing(store, decisions=5, others=(), consume=False):
     out = [f"# Orchestration briefing: {store.project}", ""]
     if not os.path.isdir(store.state):
         out.append("This folder has no orchestration state yet (.agents/state/). Start it with "
@@ -724,13 +1023,21 @@ def briefing(store, decisions=5, others=()):
     out.append("Project instructions: " + (", ".join(instr) if instr else "none (run `agents init`)"))
     out.append(f"State: {os.path.relpath(store.state, store.project)}/ "
                "(tasks.json, decisions.md, handoff.md); runs: .agents/runs/")
+    # What runs and what needs a decision come first: a model that reads only the top
+    # still sees them
+    running = store.sweep()
+    out += ["", f"## Running workers ({len(running)})", ""] + ([fmt_running(m) for m in running] or ["none"])
+    evs = store.take_events(consume)
+    if evs:
+        out += ["", f"## New worker events ({len(evs)})", ""] + [f"- {fmt_event(e)}" for e in evs[-20:]]
+        if len(evs) > 20:
+            out.append(f"- ... and {len(evs) - 20} earlier ones (list_runs)")
+    items = attention(store, running)
+    out += ["", f"## Needs your attention ({len(items)})", ""] + ([f"- {i}" for i in items] or ["nothing"])
     out += ["", store.read_handoff().strip(), ""]
     tasks = store.tasks("open")
     out.append(f"## Open tasks ({len(tasks)})")
     out += [""] + ([fmt_task(t) for t in tasks] or ["none"]) + [""]
-    running = [m for m in store.runs_list() if m["status"] == "running"]
-    if running:
-        out += ["## Running workers", ""] + [fmt_run(m) for m in running] + [""]
     recent = [m for m in store.runs_list() if m["status"] != "running"][-5:]
     if recent:
         out += ["## Latest finished runs", ""] + [fmt_run(m) for m in recent] + [""]
@@ -744,6 +1051,7 @@ def briefing(store, decisions=5, others=()):
     if others:
         out += ["", "## Other projects below this one (switch with use_project)", ""] + \
                [f"- {stored_prefix(d)}  {d}" for d in others]
+    out += ["", "## " + ORCH_CHECKLIST]
     return "\n".join(out).rstrip() + "\n"
 
 
@@ -833,6 +1141,11 @@ def start_run(store, spec, task_id=None, prompt=None, background=True, by=""):
     task = store.task(task_id) if task_id else None
     if not task and not (prompt and prompt.strip()):
         raise AgentsError("give a task, a prompt or both")
+    if task:
+        busy = [r for r in task.get("runs", []) if store._run_running(r)]
+        if busy:
+            raise AgentsError(f"{task['id']} already has a running worker ({', '.join(busy)}): wait for it "
+                              "(wait_runs) or cancel_run it first")
     text = worker_prompt(store, task, prompt) if task else prompt
     stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
     head = task["id"] if task else f"{store.prefix()}-adhoc"
@@ -858,35 +1171,38 @@ def start_run(store, spec, task_id=None, prompt=None, background=True, by=""):
                              cwd=store.project, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                              stderr=subprocess.DEVNULL, start_new_session=True,
                              env=dict(os.environ, AGENTS_PROJECT=store.project))
-        # The worker records its own pid (saving here could overwrite a quick end)
         meta["pid"] = p.pid
+        with store.runs_lock():
+            cur = store._read_meta(rid)
+            if cur.get("status") == "running" and not cur.get("pid"):
+                cur["pid"] = p.pid
+                store.save_run(cur)
         return meta
     return run_worker(store, rid)
 
 
 def run_worker(store, rid):
-    meta = store.run_meta(rid)
-    backend, model, bdef = resolve_model(store, meta["spec"])
-    timeout = store.config()["worker_timeout_minutes"]
-    with open(os.path.join(store.runs, f"{rid}.prompt")) as f:
-        prompt = f.read()
-    cmd, stdin = build_command(bdef, prompt, model)
-    meta["pid"] = os.getpid()
-    store.save_run(meta)
+    """Runs a worker's CLI and records how it ended. Whatever happens in here (the CLI
+    can't start, an error of this script, a signal), the run gets an end status and the
+    orchestrator an event."""
+    with store.runs_lock():
+        meta = store._read_meta(rid)
+        meta["pid"] = os.getpid()
+        store.save_run(meta)
+    beat = store.heartbeat_file(rid)
+    atomic_write(beat, f"{os.getpid()}\n")
     out_path = os.path.join(store.runs, f"{rid}.md")
-    # AGENTS_RUN_ID marks the process tree as a worker: the matrix and notify add-ons'
-    # hooks and commands stay quiet in it, so only the orchestrator talks to the user.
-    env = dict(os.environ, AGENTS_PROJECT=store.project, AGENTS_PROJECT_ID=store.prefix(), AGENTS_RUN_ID=rid)
-    env.pop("AGENTS_TASK", None)
-    if meta.get("task"):
-        env["AGENTS_TASK"] = meta["task"]
     p = None
+    code = None
     stopped = []   # "cancelled" (SIGTERM/SIGINT to this process) or "timeout"
+    timeout = 0
+    error = None
 
     def killpg(sig):
         # The CLI runs in a process group of its own: signal it with everything it started
-        with contextlib.suppress(ProcessLookupError, PermissionError):
-            os.killpg(p.pid, sig)
+        if p is not None:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(p.pid, sig)
 
     def on_signal(*_):
         if not stopped:
@@ -894,6 +1210,17 @@ def run_worker(store, rid):
 
     old = {sig: signal.signal(sig, on_signal) for sig in (signal.SIGTERM, signal.SIGINT)}
     try:
+        backend, model, bdef = resolve_model(store, meta["spec"])
+        timeout = store.config()["worker_timeout_minutes"]
+        with open(os.path.join(store.runs, f"{rid}.prompt")) as f:
+            prompt = f.read()
+        cmd, stdin = build_command(bdef, prompt, model)
+        # AGENTS_RUN_ID marks the process tree as a worker: the matrix and notify add-ons'
+        # hooks and commands stay quiet in it, so only the orchestrator talks to the user.
+        env = dict(os.environ, AGENTS_PROJECT=store.project, AGENTS_PROJECT_ID=store.prefix(), AGENTS_RUN_ID=rid)
+        env.pop("AGENTS_TASK", None)
+        if meta.get("task"):
+            env["AGENTS_TASK"] = meta["task"]
         with open(out_path, "w") as out:
             out.write(f"<!-- run {rid}: {backend}{':' + model if model else ''}, task {meta.get('task')}, "
                       f"started {meta['started']} -->\n\n")
@@ -908,12 +1235,17 @@ def run_worker(store, rid):
                         p.stdin.close()
                 deadline = time.monotonic() + timeout * 60 if timeout and timeout > 0 else None
                 kill_at = None
+                next_beat = time.monotonic() + HEARTBEAT_SECONDS
                 while True:
                     try:
                         code = p.wait(timeout=0.5)
                         break
                     except subprocess.TimeoutExpired:
                         pass
+                    if time.monotonic() > next_beat:
+                        with contextlib.suppress(OSError):
+                            os.utime(beat)
+                        next_beat = time.monotonic() + HEARTBEAT_SECONDS
                     if deadline and not stopped and time.monotonic() > deadline:
                         stopped.append("timeout")
                     if stopped and kill_at is None:
@@ -929,23 +1261,27 @@ def run_worker(store, rid):
             if stopped:
                 out.write(f"\nagents: run {stopped[0]}" +
                           (f" after {timeout:g} minutes" if stopped[0] == "timeout" else "") + "\n")
+    except Exception as e:   # never leave a run "running" behind
+        error = f"agents: the worker wrapper failed: {type(e).__name__}: {e}"
+        killpg(signal.SIGTERM)
+        with contextlib.suppress(OSError), open(out_path, "a") as out:
+            out.write(f"\n{error}\n")
     finally:
         for sig, h in old.items():
             signal.signal(sig, h)
-    status = stopped[0] if stopped else ("done" if code == 0 else "failed")
-    meta = store.run_meta(rid)
-    meta.update(status=status, exit_code=code, ended=now())
-    store.save_run(meta)
-    if meta.get("task"):
-        tail = store.run_output(rid, tail=1).strip()[:200]
-        if status == "done":
-            store.update_task(meta["task"], by=f"run {rid}", status="review",
-                              note=f"run {rid} finished; output in {meta['output']}")
-        elif status == "cancelled":
-            store.update_task(meta["task"], by=f"run {rid}", status="todo", note=f"run {rid} was cancelled")
-        else:
-            store.update_task(meta["task"], by=f"run {rid}", status="blocked",
-                              note=f"run {rid} {'timed out' if status == 'timeout' else 'failed'} (exit {code}): {tail}")
+    status = stopped[0] if stopped else ("done" if code == 0 and not error else "failed")
+    if code is None:
+        code = 1 if error else code
+    with store.runs_lock():
+        meta = store._read_meta(rid)
+        meta.update(status=status, exit_code=code, ended=now())
+        meta.pop("lost_reason", None)
+        store.save_run(meta)
+        detail = error or store.run_output(rid, tail=1).strip()[:200]
+        store._append_event(run_event(meta, status, f'last line: "{detail}"' if detail else ""))
+    with contextlib.suppress(OSError):
+        os.unlink(beat)
+    store.settle_task(meta)
     return meta
 
 
@@ -963,6 +1299,141 @@ def cancel_run(store, rid):
             return meta
         time.sleep(0.1)
     return meta
+
+
+PR_URL_RE = re.compile(r"https?://[^\s)>\]\"'`]+/(?:pulls?|merge_requests)/\d+")
+
+
+def done_reminder(store, task):
+    """A light check when a task is set done: if its last run mentions a pull request,
+    remind the orchestrator of the description (it never blocks)."""
+    if task.get("status") != "done" or not task.get("runs"):
+        return ""
+    urls = list(dict.fromkeys(PR_URL_RE.findall(store.run_output(task["runs"][-1]))))[:3]
+    if not urls:
+        return ""
+    return (f"\nCheck before you report it done: {', '.join(urls)} has a description (what, why, how it "
+            "was tested), not just a title.")
+
+
+def dispatch_notes(store, meta):
+    """Things worth knowing right after a dispatch: dependencies that aren't done."""
+    if not meta.get("task"):
+        return ""
+    t = store.task(meta["task"])
+    open_deps = []
+    for d in t.get("depends_on", []):
+        with contextlib.suppress(AgentsError):
+            if store.task(d).get("status") != "done":
+                open_deps.append(d)
+    return (f"Note: {t['id']} depends on {', '.join(open_deps)}, which is not done yet.\n" if open_deps else "")
+
+
+def wait_events(stores, timeout, poll=1.0, stop=None):
+    """Waits until one of these projects has a worker event, or none has a running
+    worker, or timeout seconds pass, or stop() says so. Returns the digest (events
+    consumed) or ""."""
+    end = time.monotonic() + max(0.0, timeout)
+    while True:
+        running = []
+        for st in stores:
+            if os.path.isdir(st.state):
+                running += st.sweep()
+        if any(st.has_events() for st in stores):
+            return digest(stores)
+        if not running or time.monotonic() >= end or (stop and stop()):
+            return ""
+        time.sleep(poll)
+
+
+# ---------------------------------------------------------------------------
+# Claude Code hooks: worker events reach the orchestrator without it asking
+#   SessionStart       what runs and needs attention; the checklist after a compaction
+#   UserPromptSubmit,  new worker events as additional context
+#   PostToolUse
+#   Stop (async,       waits while workers run and wakes Claude with the next event
+#    asyncRewake)      (exit 2, the events on stderr)
+# Installed by entrypoint.d/70-orchestrator.sh. They do nothing in a worker
+# (AGENTS_RUN_ID) and outside projects with orchestration state.
+# ---------------------------------------------------------------------------
+def watched_stores(cwd):
+    """The projects a session in cwd orchestrates: the project of cwd and the projects
+    below it."""
+    dirs = [find_project(cwd)] + find_projects(cwd, depth=3, budget=800)
+    return [Store(d) for d in dict.fromkeys(dirs) if os.path.isdir(os.path.join(d, ".agents", "state"))]
+
+
+def listener_file(session):
+    d = os.path.join(tempfile.gettempdir(), f"agents-{os.getuid()}")
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    return os.path.join(d, "listener-" + re.sub(r"[^A-Za-z0-9_-]", "_", str(session or "session")))
+
+
+def hook_context(event, text):
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}}))
+
+
+def run_hook(wait=False):
+    """A hook must never get in Claude's way: every failure ends quietly with 0."""
+    if os.environ.get("AGENTS_RUN_ID"):
+        return 0
+    try:
+        data = json.loads(sys.stdin.read() or "{}")
+        event = data.get("hook_event_name") or ""
+        stores = watched_stores(data.get("cwd") or os.getcwd())
+        if not stores:
+            return 0
+        if event == "SessionStart":
+            lines = []
+            for st in stores:
+                running = st.sweep()
+                n_ev = len(st.take_events(consume=False))
+                n_att = len(attention(st, running))
+                lines.append(f"- {st.prefix()} ({st.project}): {len(running)} worker(s) running, "
+                             f"{n_ev} new worker event(s), {n_att} item(s) that need attention")
+            text = ("This folder has orchestration state (.agents/):\n" + "\n".join(lines) +
+                    "\nIf you orchestrate, call get_briefing of the `agents` MCP server first.")
+            if data.get("source") in ("compact", "resume", "clear"):
+                text += "\n\n" + ORCH_CHECKLIST
+            hook_context(event, text)
+        elif event in ("UserPromptSubmit", "PostToolUse"):
+            if event == "UserPromptSubmit":
+                # The user is back: a waiting Stop listener of this session ends
+                with contextlib.suppress(OSError):
+                    os.unlink(listener_file(data.get("session_id")))
+            if str(data.get("tool_name") or "").startswith("mcp__agents__"):
+                return 0   # the agents tools put the events into their results themselves
+            if any(st.has_events() for st in stores) or event == "UserPromptSubmit":
+                text = digest(stores)
+                if text:
+                    hook_context(event, text)
+        elif event == "Stop" and wait:
+            for st in stores:
+                st.sweep()
+            if not any(st.has_events() for st in stores) and \
+                    not any(m["status"] == "running" for st in stores for m in st.runs_list()):
+                return 0
+            marker, token = listener_file(data.get("session_id")), f"{os.getpid()}-{time.time()}"
+            atomic_write(marker, token)
+
+            def replaced():
+                try:
+                    with open(marker) as f:
+                        return f.read() != token
+                except OSError:
+                    return True
+            limit = float(os.environ.get("AGENTS_WAIT_TIMEOUT") or 14400)
+            text = wait_events(stores, limit, poll=2.0, stop=replaced)
+            if not text or replaced():
+                return 0
+            with contextlib.suppress(OSError):
+                os.unlink(marker)
+            sys.stderr.write(text + "\n\nYou orchestrate these workers: handle the events now "
+                             "(orchestrator checklist, steps 2 and 3), then tell the user what changed.\n")
+            return 2
+    except Exception:  # noqa: BLE001 - a hook never fails Claude
+        return 0
+    return 0
 
 
 # ---------------------------------------------------------------------------
@@ -1080,7 +1551,8 @@ TOOLS = [
     {"name": "dispatch", "description": "Start a worker agent in the background on a task (and/or a prompt). "
      "model: an alias from .agents/config.json (e.g. worker, cheap, planner) or backend[:model] with backend "
      "claude, codex or gemini. The task goes to in_progress; when the worker ends it goes to review (or blocked). "
-     "Returns the run id; check it with get_run.",
+     "Refused while the task has a running worker. Returns the run id. When the run ends you get an event "
+     "(with the results of the agents tools, from wait_runs, and in Claude Code from hooks).",
      "props": {"model": _p("string", "Alias or backend[:model]"), "task_id": _p("string", "Task id (parser-T3, T3 or 3)"),
                "prompt": _p("string", "Extra instructions, or the whole prompt without a task")},
      "required": ["model"]},
@@ -1094,7 +1566,14 @@ TOOLS = [
      "props": {"task_id": _p("string", "Only this task's runs"),
                "status": _p("string", "running, done, failed, timeout, cancelled, lost")},
      "required": [], "ro": True},
+    {"name": "wait_runs", "description": "Wait until a worker run ends (done, failed, timeout, lost) or "
+     "checks in, then return the events with what still runs and needs attention. Returns at once when "
+     "there are unseen events or no worker runs. Use it instead of polling get_run. New events also come "
+     "with the results of every other agents tool.",
+     "props": {"timeout_seconds": _p("integer", f"How long to wait at most (default and maximum {110})")},
+     "required": [], "ro": True},
 ]
+WAIT_MAX = 110   # below the 120 s tool timeout of Codex
 
 
 class McpServer:
@@ -1106,6 +1585,7 @@ class McpServer:
         self.client_roots = False
         self.pending = []
         self.next_req = 1
+        self.watched = []   # projects this session used: their worker events come with every result
 
     def send(self, msg):
         sys.stdout.write(json.dumps(msg, ensure_ascii=False) + "\n")
@@ -1179,7 +1659,22 @@ class McpServer:
         if not args.get("project") and not self.fixed_project:
             # An id of another project (shop-T3) belongs to that project
             s = route(s, [args.get("id"), args.get("task_id"), args.get("run_id")], self.bases())
+        self.watch(s.project)
         return s
+
+    def watch(self, project):
+        if project not in self.watched:
+            self.watched.append(project)
+
+    def events_text(self):
+        """New worker events of the projects this session used, for the end of a tool
+        result. Workers get none: they don't orchestrate."""
+        if os.environ.get("AGENTS_RUN_ID"):
+            return ""
+        try:
+            return digest([Store(d) for d in self.watched])
+        except (AgentsError, OSError, ValueError):
+            return ""
 
     def by(self):
         rid = os.environ.get("AGENTS_RUN_ID")
@@ -1202,6 +1697,7 @@ class McpServer:
         if name == "use_project":
             d = resolve_project(a["project"], self.bases())
             self.selected = d
+            self.watch(d)
             note = "" if os.path.isdir(os.path.join(d, ".agents", "state")) else \
                 " It has no orchestration state yet: call init_project to start it."
             return f"Using project {stored_prefix(d)} ({d}) for the rest of this session.{note}"
@@ -1213,7 +1709,7 @@ class McpServer:
             msgs = init_project(s, a.get("id"))
             return f"Project {s.project}:\n" + "\n".join(f"- {m}" for m in msgs)
         if name == "get_briefing":
-            return briefing(s, others=self.others(s.project))
+            return briefing(s, others=self.others(s.project), consume=not os.environ.get("AGENTS_RUN_ID"))
         if name == "list_tasks":
             st = a.get("status") or "open"
             ts = s.tasks(None if st == "all" else st, a.get("owner"))
@@ -1227,7 +1723,7 @@ class McpServer:
         if name == "update_task":
             fields = {k: a.get(k) for k in ("status", "owner", "next_step", "title", "description", "model")}
             t = s.update_task(a["id"], by=self.by(), note=a.get("note"), **fields)
-            return f"Updated {fmt_task(t)}"
+            return f"Updated {fmt_task(t)}" + done_reminder(s, t)
         if name == "add_decision":
             return f"Recorded {s.add_decision(a['title'], a.get('body', ''), by=self.by())}"
         if name == "list_decisions":
@@ -1240,7 +1736,8 @@ class McpServer:
             return "Handoff written to .agents/state/handoff.md."
         if name == "dispatch":
             m = start_run(s, a["model"], a.get("task_id"), a.get("prompt"), background=True, by=self.by())
-            return f"Started {fmt_run(m)} in {s.project}\nCheck it with get_run(run_id=\"{m['id']}\")."
+            return (f"Started {fmt_run(m)} in {s.project}\n" + dispatch_notes(s, m) +
+                    "You get an event when it ends: with the results of the agents tools, or wait_runs.")
         if name == "get_run":
             m = s.run_meta(a["run_id"])
             tail = a.get("tail")
@@ -1253,6 +1750,19 @@ class McpServer:
             if a.get("status"):
                 ms = [m for m in ms if m["status"] == a["status"]]
             return "\n".join(fmt_run(m) for m in ms) or "No runs."
+        if name == "wait_runs":
+            if os.environ.get("AGENTS_RUN_ID"):
+                raise AgentsError("workers don't wait for runs; finish your task and report")
+            t = min(float(a.get("timeout_seconds") or WAIT_MAX), WAIT_MAX)
+            stores = [Store(d) for d in self.watched]
+            text = wait_events(stores, t)
+            if text:
+                return text
+            running = [fmt_running(m) for st in stores if os.path.isdir(st.state)
+                       for m in st.runs_list() if m["status"] == "running"]
+            if not running:
+                return "No worker is running and there are no new events."
+            return f"No new events in {t:g} s. Still running:\n" + "\n".join(f"- {r}" for r in running)
         raise AgentsError(f"unknown tool {name}")
 
     def tool_list(self):
@@ -1277,7 +1787,9 @@ class McpServer:
             return {"protocolVersion": version, "capabilities": {"tools": {"listChanged": False}},
                     "serverInfo": {"name": SERVER_NAME, "version": VERSION},
                     "instructions": "Shared orchestration state for every model. Orchestrators: call get_briefing "
-                                    "first and write_handoff before stopping; dispatch work to workers."}
+                                    "first and write_handoff before stopping; dispatch work to workers. New "
+                                    "worker events (a run ended, failed, was lost) are appended to every tool "
+                                    "result: handle them first. wait_runs waits for the next one."}
         if method == "ping":
             return {}
         if method == "tools/list":
@@ -1285,11 +1797,15 @@ class McpServer:
         if method == "tools/call":
             p = msg.get("params") or {}
             try:
-                text = self.call(p.get("name"), p.get("arguments") or {})
-                return {"content": [{"type": "text", "text": text}], "isError": False}
+                text, error = self.call(p.get("name"), p.get("arguments") or {}), False
             except (AgentsError, KeyError, ValueError, OSError) as e:
                 err = f"missing argument {e}" if isinstance(e, KeyError) else str(e)
-                return {"content": [{"type": "text", "text": f"Error: {err}"}], "isError": True}
+                text, error = f"Error: {err}", True
+            if p.get("name") not in ("get_briefing", "wait_runs"):
+                ev = self.events_text()
+                if ev:
+                    text += "\n\n---\n" + ev
+            return {"content": [{"type": "text", "text": text}], "isError": error}
         if method in ("resources/list", "prompts/list"):
             return {method.split("/")[0]: []}
         if method.startswith("notifications/"):
@@ -1356,6 +1872,9 @@ def main(argv=None):
     p = sub.add_parser("runs"); p.add_argument("-t", "--task")
     p = sub.add_parser("run-show"); p.add_argument("run"); p.add_argument("--tail", type=int, default=0)
     p = sub.add_parser("cancel"); p.add_argument("run")
+    p = sub.add_parser("events"); p.add_argument("--peek", action="store_true")
+    p = sub.add_parser("wait"); p.add_argument("-t", "--timeout", type=float, default=600)
+    p = sub.add_parser("hook"); p.add_argument("--wait", action="store_true")
     sub.add_parser("mcp")
     p = sub.add_parser("register"); p.add_argument("clients", nargs="*", default=["claude", "codex", "agy"])
     p.add_argument("--codex-config"); p.add_argument("--command", default=os.path.abspath(sys.argv[0]))
@@ -1373,6 +1892,8 @@ def main(argv=None):
     if a.cmd == "mcp":
         McpServer(os.environ.get("AGENTS_PROJECT")).serve()
         return 0
+    if a.cmd == "hook":
+        return run_hook(wait=a.wait)
     if a.cmd == "register":
         for m in register(a.clients, a.command, a.codex_config):
             print(m)
@@ -1410,8 +1931,9 @@ def main(argv=None):
         elif a.cmd == "task" and a.action == "show":
             print(fmt_task(s.task(a.id), full=True))
         elif a.cmd == "task" and a.action == "set":
-            print(fmt_task(s.update_task(a.id, by=by, note=a.note, status=a.status, owner=a.owner,
-                                         next_step=a.next, model=a.model, title=a.title)))
+            t = s.update_task(a.id, by=by, note=a.note, status=a.status, owner=a.owner,
+                              next_step=a.next, model=a.model, title=a.title)
+            print(fmt_task(t) + done_reminder(s, t))
         elif a.cmd == "decide":
             print(s.add_decision(a.title, read_arg(a.text), by=by))
         elif a.cmd == "decisions":
@@ -1435,6 +1957,13 @@ def main(argv=None):
             print(s.run_output(m["id"], tail=a.tail or None), end="")
         elif a.cmd == "cancel":
             print(fmt_run(cancel_run(s, a.run)))
+        elif a.cmd == "events":
+            print(digest([s], consume=not a.peek, always=True) or "No worker events.")
+        elif a.cmd == "wait":
+            text = wait_events([s], a.timeout)
+            print(text or "No new worker events" + ("; workers still running." if s.sweep() else
+                                                   " and no worker running."))
+            return 0 if text else 3
         elif a.cmd == "_worker":
             signal.signal(signal.SIGHUP, signal.SIG_IGN)
             run_worker(s, a.run)

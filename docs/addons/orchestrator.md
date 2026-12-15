@@ -19,6 +19,10 @@ project and gives all three the same interface to it:
   task along. The orchestrator never needs to know a vendor's flags.
 - **One instruction file:** `agents init` writes `AGENTS.md` and links `CLAUDE.md` and
   `GEMINI.md` to it.
+- **The orchestrator is told, it doesn't have to ask:** when a worker ends, fails, times
+  out, is cancelled or dies, the orchestrator gets an event with the next step, and the
+  briefing lists what runs and what needs a decision first. See
+  [Worker events](#worker-events).
 
 `agents` is a single Python script (standard library only) in `bin/`, on `PATH` in the
 sandbox. Nothing is downloaded and no hosts are allowlisted: workers use the hosts of the
@@ -75,6 +79,8 @@ AGENTS.md                    instructions for every agent; CLAUDE.md, GEMINI.md 
   runs/
     <run>.json  <run>.md     one worker run: status, exit code; prompt and output
                              (parser-T3-20261214-101500-codex)
+    <run>.alive              the heartbeat of a running worker
+    events.jsonl             worker events; events.cursor: how far the orchestrator has seen them
 ```
 
 Commit `AGENTS.md`, `.agents/config.json` and `.agents/state/`: then the state also
@@ -169,6 +175,7 @@ run ids stay as they are.
 | `dispatch` | Start a worker in the background on a task and/or a prompt |
 | `get_run`, `list_runs` | A run's status and the end of its output; all runs |
 | `cancel_run` | Stop a running worker and everything it started; its task goes back to `todo` |
+| `wait_runs` | Wait (up to 110 s) for the next worker event; returns at once if there are unseen events or nothing runs |
 
 Notes, decisions and handoffs are signed with the client's name (`claude-code`,
 `codex-mcp-client`, ...), so you can see which model wrote what.
@@ -197,7 +204,65 @@ with everything it started; the run shows as `cancelled` and its task goes back 
 `todo`. A worker that runs longer than `worker_timeout_minutes` in `.agents/config.json`
 (120 by default, `0` for no limit) is stopped the same way; the run shows as `timeout` and
 its task as `blocked`. A worker that died without recording its end, for example on a
-container restart, shows as `lost`.
+container restart, shows as `lost`, and its task as `blocked` (see below).
+
+`dispatch` refuses a task that already has a running worker, and `update_task` refuses
+to set `done` while one runs: wait for it or cancel it first. A run that ends after its
+task was dispatched again, or set `done` or `cancelled`, only adds a note to the task.
+
+## Worker events
+
+A weaker orchestrator model reliably does what it is told, but it rarely notices on its
+own that a worker has finished or died. So the add-on doesn't leave that to it:
+
+- **Every end is an event.** The worker's wrapper appends one to
+  `.agents/runs/events.jsonl` however the run ends: `done`, `failed`, `timeout`,
+  `cancelled`, or an error of the wrapper itself. Each event says what to do next
+  ("review it: get_run, then update_task").
+- **Dead workers are found.** The wrapper touches `.agents/runs/<run>.alive` every 15
+  seconds. A run whose process is gone, whose heartbeat is older than 3 minutes (a frozen
+  wrapper, or a container restart that gave its pid to another process) or that never
+  started is marked `lost`, with an event, and its task goes to `blocked`. Before, such
+  a task stayed `in_progress` forever.
+- **Long runs check in.** Every `worker_checkin_minutes` (30 by default, `0` for never) a
+  running worker produces a "still running" event, so the orchestrator looks at it.
+- **The events come to the orchestrator.** Each event is shown once (one cursor per
+  project), by whichever of these comes first:
+    - the result of *any* `agents` MCP tool, with what still runs and what needs
+      attention (this works for Claude Code, Codex and the Antigravity CLI alike);
+    - `wait_runs`, which waits for the next event instead of polling `get_run`;
+    - in Claude Code, hooks the add-on installs in the managed settings: after every
+      tool call and prompt (`PostToolUse`, `UserPromptSubmit`) the new events are added
+      as context, and when Claude stops while workers run, a background `Stop` hook
+      (`asyncRewake`, like the matrix listener) waits and **wakes the orchestrator** with
+      the next event. A prompt typed in the terminal ends that wait. At `SessionStart`
+      the hook says what runs and needs attention, and after a compaction it repeats the
+      checklist;
+    - `get_briefing`, and `agents events` / `agents wait` on the command line
+      (`agents brief` and `agents events --peek` show events without marking them seen).
+- **The briefing starts with what needs a decision:** running workers with their age,
+  new events and a "Needs your attention" list worked out from the state (tasks in
+  `review` or `blocked`, a task `in_progress` with no worker, tasks ready to dispatch),
+  before the handoff. It ends with the orchestrator checklist.
+- **A light check of pull requests:** the worker prompt asks for a PR description and
+  the PR's URL in the report, and setting a task `done` whose last run mentions a pull
+  request reminds the orchestrator to check that the PR has a description. It never
+  refuses.
+
+The hooks do nothing in workers (`AGENTS_RUN_ID`) and in folders without orchestration
+state. They watch the project of the folder Claude started in and the projects below it.
+`AGENTS_HOOKS=off` in `sandbox.env` leaves them out; `AGENTS_WAIT_TIMEOUT` (14400 seconds)
+limits how long the `Stop` hook waits. There is meant to be one orchestrator per project:
+two sessions that both orchestrate it share the events, each seeing some of them.
+
+### The orchestrator checklist
+
+The takeover prompt, the end of the briefing, `AGENTS.md` (for new projects) and the
+context after a compaction carry the same short checklist: worker events first; read and
+review every finished run, so that no task stays in `review`; find out why runs failed or
+were lost; check the result (and a PR's description) before `done`; dispatch instead of
+implementing; tell the user what still runs before ending a turn, and `write_handoff`
+before stopping.
 
 ### Workers don't talk to you
 
@@ -229,6 +294,7 @@ Aliases and backends can be changed per project:
     "reviewer": "gemini"
   },
   "worker_timeout_minutes": 120,
+  "worker_checkin_minutes": 30,
   "backends": {
     "claude": { "command": ["claude", "-p", "--dangerously-skip-permissions"], "model_args": ["--model", "{model}"] }
   }
@@ -282,6 +348,7 @@ agents decide "Use TOML for config" "JSON has no comments"
 agents handoff write - < notes.md
 agents run cheap -t T3                         # worker in the foreground
 agents runs; agents run-show <run>; agents cancel <run>
+agents events [--peek]; agents wait -t 600     # worker events; wait for the next one
 ```
 
 ## Troubleshooting
@@ -301,6 +368,11 @@ agents runs; agents run-show <run>; agents cancel <run>
   have the id 'x'":** run `agents set-id` in one of them.
 - **`dispatch` says a CLI is not installed:** its coding-agent add-on is missing or its
   install failed (agent log).
+- **The orchestrator isn't woken when a worker ends (Claude Code):** look for
+  `orchestrator: Claude Code hooks` in the agent log and for `agents hook` in
+  `/etc/claude-code/managed-settings.json`. The hooks watch the project of the folder
+  Claude started in and those below it; a project elsewhere (chosen with `use_project`)
+  still gets its events with the `agents` tools' results and `wait_runs`.
 - **A worker hangs:** `cancel_run` / `agents cancel RUN` stops it; `worker_timeout_minutes`
   stops it anyway after two hours by default. If a Claude worker never exits, look for a
   hook of your own that waits: hooks in `claude -p` keep the run alive until they end.
