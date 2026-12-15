@@ -408,6 +408,8 @@ has "brief: the checklist" "$b" "## Orchestrator checklist"
 before=$(grep -n "## Running workers" <<< "$b" | cut -d: -f1); after=$(grep -n "^# Handoff" <<< "$b" | cut -d: -f1)
 check "brief: workers before the handoff" "$(( before < after ))" 1
 has "the takeover prompt has the checklist" "$(ev prompt)" "Orchestrator checklist"
+has "the checklist: reports are a summary and the artifact's link" "$b" "only a short summary and the artifact's link"
+has "and so is AGENTS.md" "$(cat "$E/AGENTS.md")" "only a short summary and the artifact's link"
 ev cancel "$rid" > /dev/null
 # MCP: events come with every tool result, once; wait_runs waits for the next one
 ev events > /dev/null

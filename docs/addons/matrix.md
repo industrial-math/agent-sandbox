@@ -38,6 +38,10 @@ its reports. Both can run together.
   - `stop`: Claude finished a turn: its final message is posted to reports. When Claude
     can publish [artifacts](claude-code.md#artifacts), its notes tell it to put longer
     reports there, so the final message is a short summary with the artifact's link.
+    A final message (or a `matrix send -r reports`) of more than 8 lines or 800
+    characters is still posted in full, up to 4000 characters, but Claude gets a hint
+    to move the details into an artifact: with `send` at once, for a final message with
+    your next prompt or Matrix reply.
   - `listen`: after it finished, a background hook waits up to `MATRIX_LISTEN_TIMEOUT`
     seconds for your message in `MATRIX_LISTEN_ROOMS` (reports and questions), or for a
     Matrix reply to one of its own messages in any room, and wakes Claude with it, even

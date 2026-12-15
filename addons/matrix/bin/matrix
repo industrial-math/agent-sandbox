@@ -1,7 +1,9 @@
 #!/bin/bash
 # matrix: talk to the user in Matrix rooms (matrix add-on).
 #
-#   matrix send [-r ROOM] [--notice] MESSAGE...   post a message ("-" reads stdin)
+#   matrix send [-r ROOM] [--notice] MESSAGE...   post a message ("-" reads stdin); the
+#                                                 reports room: a short summary and the
+#                                                 artifact's link, details in the artifact
 #   matrix ask  [-r ROOM] [-w SECONDS] QUESTION... post a question, wait for the answer
 #   matrix read [-r ROOM] [-w SECONDS]            new messages from the user, all rooms
 #                                                 but notes
@@ -29,7 +31,7 @@ STATE=${MATRIX_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/agent-sandbox/ma
 MARK=org.industrial_math.agent_sandbox
 SESSION=${CLAUDE_CODE_SESSION_ID:-}
 INSTANCE=${MATRIX_INSTANCE:-${HOSTNAME:-$(cat /etc/hostname 2>/dev/null || echo sandbox)}}
-usage() { sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'; }
 die() { echo "matrix: $*" >&2; exit 1; }
 
 # ---------------------------------------------------------------------------
@@ -237,11 +239,22 @@ text_arg() {   # the message: arguments, or stdin for "-"
     if [ "$*" = "-" ]; then cat; else printf '%s' "$*"; fi
 }
 
+# The reports room is for a short summary and the artifact's link. A longer report is
+# still posted; the agent gets a hint (send: on stderr; a final message: with the next
+# prompt or Matrix reply).
+REPORT_MAX_LINES=8 REPORT_MAX_CHARS=800
+REPORT_HINT="The reports room is for a short summary and the artifact's link only: put details, tables, logs and reviews in an artifact (republish the same one when it changes) and post its link."
+report_size() {   # report_size TEXT: prints "N lines, M characters" if TEXT is too long
+    local n; n=$(printf '%s\n' "$1" | wc -l)
+    [ "$n" -gt "$REPORT_MAX_LINES" ] || [ ${#1} -gt "$REPORT_MAX_CHARS" ] || return 1
+    printf '%s lines, %s characters' "$n" "${#1}"
+}
+
 # ---------------------------------------------------------------------------
 # Commands
 # ---------------------------------------------------------------------------
 cmd_send() {
-    local room=notices type=m.text text id
+    local room=notices type=m.text text id size
     while [ $# -gt 0 ]; do
         case "$1" in
             -r|--room) room=${2:?-r needs a room}; shift 2 ;;
@@ -257,6 +270,14 @@ cmd_send() {
     [ -n "$text" ] || die "empty message"
     id=$(room_id "$room")
     send_msg "$id" "$text" "$type" > /dev/null
+    if is_reports "$room" "$id" && size=$(report_size "$text"); then
+        echo "matrix: posted, but that's $size. $REPORT_HINT" >&2
+    fi
+}
+# is_reports ROOM ID: ROOM is the reports room (by purpose, or the ID configured for it)
+is_reports() {
+    [ "${1,,}" = reports ] && return 0
+    [ -n "${ROOM[reports]:-}" ] && [ "$2" = "$(room_id reports 2>/dev/null)" ]
 }
 
 # wait_reply ROOMS_JSON SINCE SECONDS [EVENT_ID]: the first message of an allowed user
@@ -481,6 +502,15 @@ listener_file() {
     local s; s=$(jq -r '.session_id // "session"' <<< "$1" 2>/dev/null || echo session)
     printf '%s/listener-%s' "$STATE" "${s//[^A-Za-z0-9_-]/_}"
 }
+# Marks a session whose last final message was too long for the reports room
+long_report_file() { local f; f=$(listener_file "$1"); printf '%s' "${f%/*}/long-report-${f##*/listener-}"; }
+# long_report_hint INPUT: the hint for a too long last report, once
+long_report_hint() {
+    local f size; f=$(long_report_file "$1")
+    [ -f "$f" ] || return 0
+    size=$(cat "$f"); rm -f "$f"
+    printf 'Your last final message, posted to the Matrix reports room, had %s. %s\n' "$size" "$REPORT_HINT"
+}
 
 # Workers that the orchestrator add-on dispatches (`agents run` / dispatch) have
 # AGENTS_RUN_ID set: only the orchestrator talks to the user, so their hooks do nothing
@@ -493,7 +523,7 @@ hook() {
     is_worker && exit 0
     exec 2>/dev/null
     load_settings
-    local input event project title msg type
+    local input event project title msg type size
     input=$(cat)
     SESSION=$(jq -r --arg s "$SESSION" '.session_id // $s' <<< "$input")
     event=$(jq -r '.hook_event_name // empty' <<< "$input")
@@ -510,6 +540,8 @@ hook() {
             send_msg "$(room_id questions)" "$title: $msg" > /dev/null ;;
         Stop)
             msg=$(jq -r '.last_assistant_message // empty' <<< "$input")
+            if size=$(report_size "$msg"); then printf '%s' "$size" > "$(long_report_file "$input")"
+            else rm -f "$(long_report_file "$input")"; fi
             [ ${#msg} -le 4000 ] || msg="${msg:0:4000}"$'\n[...]'
             send_msg "$(room_id reports)" "$title finished.${msg:+$'\n\n'$msg}" > /dev/null ;;
         SessionStart)
@@ -517,7 +549,8 @@ hook() {
             send_msg "$(room_id notices)" "$title: session started" m.notice > /dev/null ;;
         UserPromptSubmit)
             # The user is back at the terminal: stop waiting for a Matrix reply
-            rm -f "$(listener_file "$input")" ;;
+            rm -f "$(listener_file "$input")"
+            long_report_hint "$input" ;;
     esac
 }
 
@@ -564,7 +597,8 @@ hook_listen() {
         printf 'The user (%s) wrote to you in the Matrix room "%s":\n\n%s\n\n' "$who" "$room" "$body" >&2
     fi
     if has_event stop; then
-        echo "Carry on accordingly. They read your answer in Matrix: your final message is posted to the reports room when you finish." >&2
+        echo "Carry on accordingly. They read your answer in Matrix: your final message is posted to the reports room when you finish (a short summary and the artifact's link)." >&2
+        long_report_hint "$input" >&2
     else
         echo "Carry on accordingly. They read your answer in Matrix: reply with 'matrix send -r $room ...'." >&2
     fi
