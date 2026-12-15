@@ -33,6 +33,7 @@ fails=0
 ok()   { echo "ok    $1"; }
 fail() { echo "FAIL  $1${2:+: $2}"; fails=$((fails + 1)); }
 check() { if [ "$2" = "$3" ]; then ok "$1"; else fail "$1" "expected '$3', got '$2'"; fi; }
+has()   { if grep -q -- "$3" <<< "$2"; then ok "$1"; else fail "$1" "no '$3' in: $(head -c 300 <<< "$2")"; fi; }
 post() {   # post ROOM BODY [REPLY_TO] [SENDER]: a message from the user (or agent2)
     jq -nc --arg r "$1" --arg b "$2" --arg t "${3:-}" --arg a "${4:-}" '{room: $r, body: $b, reply_to: $t, as: $a}' \
         | curl -s -X POST --data-binary @- "$HS/test/post" | jq -r .event_id
@@ -109,6 +110,28 @@ check "notes -n 5 shows the last 5" "$("$M" notes -n 5 2>/dev/null | grep '^bulk
 check "notes N and --last N are -n N" "$("$M" notes 3 2>/dev/null | grep -c '^\['),$("$M" notes --last 2 2>/dev/null | grep -c '^\[')" "3,2"
 check "notes says when there are older ones" "$("$M" notes -n 5 2>&1 >/dev/null)" "(the last 5 notes; older ones: matrix notes -n N, --all, -s TEXT)"
 check "notes is quiet when it shows everything" "$("$M" notes --all 2>&1 >/dev/null; "$M" notes -s 'quota resets' 2>&1 >/dev/null)" ""
+
+# The reports room gets a short summary and the artifact's link: a long report is still
+# posted, with a hint; other rooms and short reports get none
+long=$(seq 1 20 | sed 's/^/detail line /')
+err=$("$M" send -r reports "$long" 2>&1 >/dev/null)
+check "a long report is still posted" "$(curl -s "$HS/test/sent" | jq -r 'last | "\(.room) \(.body | length)"')" "$R ${#long}"
+has "with a hint to use an artifact" "$err" "the artifact's link"
+has "that says how long it was" "$err" "20 lines"
+check "a short report gets no hint" "$("$M" send -r reports "Done: https://claude.ai/code/artifact/x" 2>&1 >/dev/null)" ""
+check "a long notice gets no hint" "$("$M" send "$long" 2>&1 >/dev/null)" ""
+check "the help says so" "$("$M" --help | grep -c "artifact's link")" 1
+hk_in() { jq -nc --arg e "$1" --arg m "${2:-}" '{hook_event_name: $e, session_id: "lr", last_assistant_message: $m}'; }
+"$M" --hook <<< "$(hk_in Stop "$long")"
+out=$("$M" --hook <<< "$(hk_in UserPromptSubmit)")
+has "a long final message: a hint with the next prompt" "$out" "the artifact's link"
+check "only once" "$("$M" --hook <<< "$(hk_in UserPromptSubmit)")" ""
+"$M" --hook <<< "$(hk_in Stop "$long")"; "$M" --hook <<< "$(hk_in Stop "All done, see the artifact")"
+check "a short final message clears it" "$("$M" --hook <<< "$(hk_in UserPromptSubmit)")" ""
+"$M" --hook <<< "$(hk_in Stop "$long")"
+hk_in Stop "$long" | "$M" --hook-listen 2> "$TMP/wake-lr" & p1=$!; sleep 1
+post "$R" "thanks" > /dev/null; wait $p1
+has "and with a Matrix reply that wakes the session" "$(cat "$TMP/wake-lr")" "had 20 lines"
 
 # Matrix replies wake only the session whose message they answer, in any room, and
 # carry the message replied to. Several sessions (and instances) listen at once.

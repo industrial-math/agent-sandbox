@@ -25,7 +25,8 @@ matrix note "Benchmark baseline on main: 41.2 s (bench/run.jl)"   # add a note
   in an artifact, and republish the same one when you update it. Your final message is
   then two or three lines plus the artifact's `https://claude.ai/code/artifact/...` link.
   Don't paste the report into Matrix as well. Without the Artifact tool, keep posting
-  the summary itself.
+  the summary itself. A report of more than 8 lines or 800 characters is still posted,
+  but you get a hint: the reports room holds only the summary and the link.
 - When the user answers one of your messages with Matrix's *Reply*, you get the message
   they replied to along with their answer: quoted in `matrix read` and in a reply that
   wakes you, on stderr in `matrix ask`. Replies to other sessions' messages go to those

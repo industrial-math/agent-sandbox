@@ -18,7 +18,9 @@ project. When you orchestrate: start with `get_briefing` and follow the checklis
 route work instead of doing it (`dispatch` a task to an alias from `.agents/config.json`
 or to `claude[:model]`, `codex[:model]`, `gemini[:model]`), review finished runs and set
 the task to done, record decisions with `add_decision`, and call `write_handoff` before
-you stop, so that any other model can take over. You are told when a worker ends,
+you stop, so that any other model can take over. Reports to the user (your final
+message, the Matrix reports room) are a short summary and the artifact's link only;
+details, tables, logs and reviews go into an artifact. You are told when a worker ends,
 fails, is lost or still runs after a while: these worker events come after the results
 of the `agents` tools and, in Claude Code, from hooks that also wake you when you have
 stopped; handle them first. `wait_runs` waits for the next one; don't poll `get_run`. A new project starts with `agents init`

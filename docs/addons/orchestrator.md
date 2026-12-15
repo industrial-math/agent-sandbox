@@ -261,8 +261,9 @@ The takeover prompt, the end of the briefing, `AGENTS.md` (for new projects) and
 context after a compaction carry the same short checklist: worker events first; read and
 review every finished run, so that no task stays in `review`; find out why runs failed or
 were lost; check the result (and a PR's description) before `done`; dispatch instead of
-implementing; tell the user what still runs before ending a turn, and `write_handoff`
-before stopping.
+implementing; report to the user with a short summary and the artifact's link only
+(details go into an [artifact](claude-code.md#artifacts), the reports room stays short);
+tell the user what still runs before ending a turn, and `write_handoff` before stopping.
 
 ### Workers don't talk to you
 

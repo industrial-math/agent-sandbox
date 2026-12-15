@@ -115,7 +115,9 @@ task, or ask the user. A task in_progress without a running worker needs a decis
 4. Before you set a task done: its result is checked (tests, a review run), and a pull \
 request it opened has a description (what, why, how it was tested).
 5. Route work with `dispatch` instead of doing it; record decisions with `add_decision`.
-6. Before you end your turn: tell the user which workers still run. You are told when \
+6. Reports to the user (your final message, the Matrix reports room): only a short \
+summary and the artifact's link. Details, tables, logs and reviews go into an artifact.
+7. Before you end your turn: tell the user which workers still run. You are told when \
 they end (Claude Code wakes you; elsewhere call `wait_runs`). Before you stop \
 orchestrating: `write_handoff`."""
 
@@ -141,6 +143,8 @@ MCP server (or the `agents` command), so that any model can take over at any tim
 - Record every decision that a later orchestrator must not undo with `add_decision`.
 - Worker events (a run ended, failed, was lost, still runs) come with the `agents`
   tools' results; handle them first. `wait_runs` waits for the next one.
+- The reports room gets only a short summary and the artifact's link; everything
+  else (details, tables, logs, reviews) goes into an artifact.
 - Your own memory or notes system is a cache. If it disagrees with `.agents/state/`,
   the files win.
 """
@@ -1429,7 +1433,8 @@ def run_hook(wait=False):
             with contextlib.suppress(OSError):
                 os.unlink(marker)
             sys.stderr.write(text + "\n\nYou orchestrate these workers: handle the events now "
-                             "(orchestrator checklist, steps 2 and 3), then tell the user what changed.\n")
+                             "(orchestrator checklist, steps 2 and 3), then tell the user what changed: "
+                             "a short summary and the artifact's link (step 6).\n")
             return 2
     except Exception:  # noqa: BLE001 - a hook never fails Claude
         return 0
