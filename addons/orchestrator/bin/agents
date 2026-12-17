@@ -35,7 +35,9 @@ Commands:
     agents cancel RUN                    stop a running worker
     agents events [--peek]               new worker events (--peek: don't mark them as seen)
     agents wait [-t SECONDS]             wait for the next worker event (default 600 s)
+    agents limits [--json]               the 5-hour and weekly usage windows of claude, codex, agy
     agents hook [--wait]                 Claude Code hooks: pass worker events to the orchestrator
+    agents statusline                    Claude Code status line: records its usage limits for `limits`
     agents mcp                           the MCP server (stdio), for every CLI
     agents register [claude] [codex] [agy] [--codex-config FILE]
                                          add the MCP server to those CLIs' configs
@@ -117,7 +119,11 @@ request it opened has a description (what, why, how it was tested).
 5. Route work with `dispatch` instead of doing it; record decisions with `add_decision`.
 6. Reports to the user (your final message, the Matrix reports room): only a short \
 summary and the artifact's link. Details, tables, logs and reviews go into an artifact.
-7. Before you end your turn: tell the user which workers still run. You are told when \
+7. Usage limits: `get_limits` (or `agents limits`) shows how much of each CLI's 5-hour \
+and weekly window is used. Check it when you start and before you dispatch a batch of \
+work. Above 80 %, route new work to a CLI with headroom. If the CLI you run in is that \
+close, `write_handoff` now and tell the user which CLI can take over, before yours stops.
+8. Before you end your turn: tell the user which workers still run. You are told when \
 they end (Claude Code wakes you; elsewhere call `wait_runs`). Before you stop \
 orchestrating: `write_handoff`."""
 
@@ -143,6 +149,9 @@ MCP server (or the `agents` command), so that any model can take over at any tim
 - Record every decision that a later orchestrator must not undo with `add_decision`.
 - Worker events (a run ended, failed, was lost, still runs) come with the `agents`
   tools' results; handle them first. `wait_runs` waits for the next one.
+- Check the usage limits (`get_limits`) before a batch of work: route work away from
+  a CLI whose 5-hour or weekly window is nearly used up, and write the handoff early
+  when it is the orchestrator's own CLI.
 - The reports room gets only a short summary and the artifact's link; everything
   else (details, tables, logs, reviews) goes into an artifact.
 - Your own memory or notes system is a cache. If it disagrees with `.agents/state/`,
@@ -1399,18 +1408,21 @@ def run_hook(wait=False):
                     "\nIf you orchestrate, call get_briefing of the `agents` MCP server first.")
             if data.get("source") in ("compact", "resume", "clear"):
                 text += "\n\n" + ORCH_CHECKLIST
-            hook_context(event, text)
+            warning = claude_limit_warning()
+            hook_context(event, text + ("\n\n" + warning if warning else ""))
         elif event in ("UserPromptSubmit", "PostToolUse"):
             if event == "UserPromptSubmit":
                 # The user is back: a waiting Stop listener of this session ends
                 with contextlib.suppress(OSError):
                     os.unlink(listener_file(data.get("session_id")))
-            if str(data.get("tool_name") or "").startswith("mcp__agents__"):
-                return 0   # the agents tools put the events into their results themselves
-            if any(st.has_events() for st in stores) or event == "UserPromptSubmit":
-                text = digest(stores)
-                if text:
-                    hook_context(event, text)
+            parts = [claude_limit_warning()]
+            # the agents tools put the events into their results themselves
+            if not str(data.get("tool_name") or "").startswith("mcp__agents__") and \
+                    (any(st.has_events() for st in stores) or event == "UserPromptSubmit"):
+                parts.insert(0, digest(stores))
+            text = "\n\n".join(p for p in parts if p)
+            if text:
+                hook_context(event, text)
         elif event == "Stop" and wait:
             for st in stores:
                 st.sweep()
@@ -1439,6 +1451,318 @@ def run_hook(wait=False):
     except Exception:  # noqa: BLE001 - a hook never fails Claude
         return 0
     return 0
+
+
+# ---------------------------------------------------------------------------
+# Usage limits: how much of each CLI's 5-hour and weekly window is used
+#   codex   `codex app-server`, request account/rateLimits/read (primary: 5 h,
+#           secondary: weekly, each with usedPercent and resetsAt)
+#   agy     `agy usage --json` (Antigravity CLI 1.5.22 or later)
+#   claude  no command prints it outside the interactive /usage. The status line gets
+#           rate_limits (five_hour, seven_day: used_percentage, resets_at) with every
+#           update; `agents statusline`, installed as Claude Code's status line, records
+#           them, and `limits` reads that record.
+# ---------------------------------------------------------------------------
+LIMIT_WARN = 80        # percent; AGENTS_LIMIT_WARN changes it
+LIMIT_TIMEOUT = 20     # seconds for one CLI's answer; AGENTS_LIMIT_TIMEOUT changes it
+CLAUDE_WINDOWS = (("five_hour", "5h"), ("seven_day", "weekly"))
+
+
+def limit_warn():
+    try:
+        return float(os.environ.get("AGENTS_LIMIT_WARN") or LIMIT_WARN)
+    except ValueError:
+        return float(LIMIT_WARN)
+
+
+def limits_dir():
+    d = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "agents")
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    return d
+
+
+def window_name(mins):
+    if not isinstance(mins, (int, float)) or mins <= 0:
+        return "window"
+    mins = int(mins)
+    if mins == 10080:
+        return "weekly"
+    if mins % 1440 == 0:
+        return f"{mins // 1440}d"
+    if mins % 60 == 0:
+        return f"{mins // 60}h"
+    return f"{mins}min"
+
+
+def fmt_reset(ts):
+    if not isinstance(ts, (int, float)) or ts <= 0:
+        return ""
+    when = dt.datetime.fromtimestamp(ts).astimezone()
+    left = ts - time.time()
+    fmt = "%H:%M" if left < 20 * 3600 else "%a %d %b %H:%M"
+    return f"resets {when.strftime(fmt)}"
+
+
+def backend_exe(name):
+    return shutil.which(BACKENDS[name]["command"][0])
+
+
+def limits_claude():
+    path = os.path.join(limits_dir(), "claude-limits.json")
+    out = {"backend": "claude", "windows": []}
+    try:
+        with open(path) as f:
+            rec = json.load(f)
+    except (OSError, ValueError):
+        out["error"] = ("no record yet: Claude Code's status line records the limits after the first "
+                        "reply of an interactive session (claude.ai plans only); /usage shows them")
+        return out
+    rl, now_ = rec.get("rate_limits") or {}, time.time()
+    for key, name in CLAUDE_WINDOWS:
+        w = rl.get(key) or {}
+        used, reset = w.get("used_percentage"), w.get("resets_at")
+        if not isinstance(used, (int, float)):
+            continue
+        if isinstance(reset, (int, float)) and reset < now_:
+            out["windows"].append({"name": name, "used": 0.0, "note": "reset since the record"})
+        else:
+            out["windows"].append({"name": name, "used": float(used), "resets_at": reset})
+    age = int((now_ - float(rec.get("recorded") or now_)) // 60)
+    out["note"] = f"recorded by the status line {age} min ago"
+    return out
+
+
+def _codex_rpc(exe, timeout):
+    """One account/rateLimits/read over `codex app-server` (JSON-RPC, one message per line)."""
+    import queue
+    import threading
+    proc = subprocess.Popen([exe, "app-server"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, text=True, start_new_session=True)
+    lines = queue.Queue()
+
+    def reader():
+        for line in proc.stdout:
+            lines.put(line)
+        lines.put(None)
+    threading.Thread(target=reader, daemon=True).start()
+    deadline = time.time() + timeout
+
+    def send(msg):
+        proc.stdin.write(json.dumps(msg) + "\n")
+        proc.stdin.flush()
+
+    def answer(mid):
+        while True:
+            try:
+                line = lines.get(timeout=max(0.1, deadline - time.time()))
+            except queue.Empty:
+                raise AgentsError(f"no answer from `codex app-server` in {timeout:g} s") from None
+            if line is None:
+                raise AgentsError("`codex app-server` ended without an answer")
+            with contextlib.suppress(ValueError):
+                msg = json.loads(line)
+                if isinstance(msg, dict) and msg.get("id") == mid and "method" not in msg:
+                    if msg.get("error"):
+                        raise AgentsError((msg["error"] or {}).get("message") or "error")
+                    return msg.get("result") or {}
+    try:
+        send({"id": 1, "method": "initialize",
+              "params": {"clientInfo": {"name": "agents", "title": "agents", "version": VERSION}}})
+        answer(1)
+        send({"method": "initialized"})
+        send({"id": 2, "method": "account/rateLimits/read"})
+        return answer(2)
+    finally:
+        with contextlib.suppress(OSError, ProcessLookupError):
+            proc.stdin.close()
+        with contextlib.suppress(OSError, ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGTERM)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=2)
+
+
+def limit_timeout():
+    try:
+        return max(1.0, float(os.environ.get("AGENTS_LIMIT_TIMEOUT") or LIMIT_TIMEOUT))
+    except ValueError:
+        return float(LIMIT_TIMEOUT)
+
+
+def limits_codex(timeout=None):
+    timeout = timeout or limit_timeout()
+    exe = backend_exe("codex")
+    if not exe:
+        return None
+    out = {"backend": "codex", "windows": []}
+    try:
+        res = _codex_rpc(exe, timeout)
+    except (AgentsError, OSError) as e:
+        out["error"] = str(e)
+        return out
+    snaps = [s for s in (res.get("rateLimitsByLimitId") or {}).values() if isinstance(s, dict)] \
+        or [res.get("rateLimits") or {}]
+    for snap in snaps:
+        label = snap.get("limitName") or snap.get("limitId") or ""
+        label = "" if label in ("codex", "") else f"{label} "
+        for key in ("primary", "secondary"):
+            w = snap.get(key)
+            if isinstance(w, dict) and isinstance(w.get("usedPercent"), (int, float)):
+                out["windows"].append({"name": label + window_name(w.get("windowDurationMins")),
+                                       "used": float(w["usedPercent"]), "resets_at": w.get("resetsAt")})
+        if snap.get("rateLimitReachedType"):
+            out["note"] = f"limit reached ({snap['rateLimitReachedType']})"
+    if res.get("ordinaryUsageAllowed") is False:
+        out["note"] = "usage not allowed now (limit reached)"
+    if not out["windows"] and not out.get("note"):
+        out["note"] = "no 5-hour or weekly window reported (API key login, or a plan without them)"
+    return out
+
+
+def limits_agy(timeout=None):
+    """agy prints one row per quota (model group, limit, what is left, reset). Its JSON
+    fields are not documented, so the rows are shown as they come."""
+    timeout = timeout or limit_timeout()
+    exe = backend_exe("agy")
+    if not exe:
+        return None
+    out = {"backend": "agy", "windows": []}
+    try:
+        r = subprocess.run([exe, "usage", "--json"], capture_output=True, text=True, timeout=timeout,
+                           stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        out["error"] = f"no answer from `agy usage` in {timeout:g} s"
+        return out
+    except OSError as e:
+        out["error"] = str(e)
+        return out
+    if r.returncode != 0:
+        msg = (r.stderr or r.stdout).strip().splitlines()
+        out["error"] = f"`agy usage` failed: {msg[-1] if msg else 'exit ' + str(r.returncode)}" + \
+            " (it needs agy 1.5.22 or later and a Google sign-in, not an API key)"
+        return out
+    try:
+        data = json.loads(r.stdout)
+    except ValueError:
+        out["rows"] = [ln.strip() for ln in r.stdout.splitlines() if ln.strip()][:20]
+        return out
+    rows = data
+    if isinstance(data, dict):
+        rows = next((v for v in data.values() if isinstance(v, list)), [data])
+    out["rows"] = [", ".join(f"{k}: {v}" for k, v in row.items() if not isinstance(v, (dict, list)))
+                   if isinstance(row, dict) else str(row) for row in (rows if isinstance(rows, list) else [rows])][:20]
+    out["raw"] = data
+    return out
+
+
+def collect_limits(backends=("claude", "codex", "agy")):
+    found = []
+    for b in backends:
+        if b == "claude":
+            if backend_exe("claude") or os.path.exists(os.path.join(limits_dir(), "claude-limits.json")):
+                found.append(limits_claude())
+        else:
+            res = {"codex": limits_codex, "agy": limits_agy}[b]()
+            if res is not None:
+                found.append(res)
+    return found
+
+
+def fmt_limits(found):
+    if not found:
+        return "No coding CLI (claude, codex, agy) is installed here."
+    warn, hot, lines = limit_warn(), [], []
+    for res in found:
+        b = res["backend"]
+        parts = []
+        for w in res["windows"]:
+            extra = w.get("note") or fmt_reset(w.get("resets_at"))
+            parts.append(f"{w['name']} {w['used']:.0f} % used" + (f" ({extra})" if extra else ""))
+            if w["used"] >= warn:
+                hot.append(f"{b} {w['name']}")
+        if res.get("error"):
+            parts.append(res["error"])
+        text = ", ".join(parts)
+        if res.get("note"):
+            text += ("; " if text else "") + res["note"]
+        lines.append(f"- {b}: {text}" if text or not res.get("rows") else f"- {b}:")
+        lines += [f"    {row}" for row in res.get("rows") or []]
+    out = "Usage limits of the coding CLIs (5-hour and weekly windows, resets in local time):\n" + "\n".join(lines)
+    if hot:
+        out += (f"\n\nAt or above {warn:.0f} %: {', '.join(hot)}. Route new work to a CLI with headroom. "
+                "If one of them is the CLI you orchestrate in, call write_handoff now and tell the user "
+                "which CLI can take over, before yours stops.")
+    return out
+
+
+def run_statusline():
+    """Claude Code's status line: records rate_limits for `agents limits`, then prints the
+    user's own status line (statusLine in ~/.claude/settings.json, or
+    AGENTS_STATUSLINE_COMMAND) or a short default. Never fails."""
+    raw = sys.stdin.read()
+    try:
+        data = json.loads(raw or "{}")
+    except ValueError:
+        data = {}
+    rl = data.get("rate_limits") if isinstance(data, dict) else None
+    if isinstance(rl, dict) and any(isinstance(rl.get(k), dict) for k, _ in CLAUDE_WINDOWS):
+        with contextlib.suppress(OSError):
+            atomic_write(os.path.join(limits_dir(), "claude-limits.json"),
+                         json.dumps({"recorded": time.time(), "rate_limits": rl}) + "\n")
+    cmd = os.environ.get("AGENTS_STATUSLINE_COMMAND")
+    if not cmd:
+        cfg = os.path.join(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude"), "settings.json")
+        with contextlib.suppress(OSError, ValueError, AttributeError):
+            with open(cfg) as f:
+                sl = json.load(f).get("statusLine") or {}
+            if sl.get("type", "command") == "command" and "agents statusline" not in (sl.get("command") or ""):
+                cmd = sl.get("command")
+    if cmd:
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            r = subprocess.run(cmd, shell=True, input=raw, capture_output=True, text=True, timeout=10)
+            sys.stdout.write(r.stdout)
+            return 0
+    parts = []
+    model = ((data.get("model") or {}).get("display_name") if isinstance(data, dict) else None)
+    if model:
+        parts.append(f"[{model}]")
+    for key, name in CLAUDE_WINDOWS:
+        used = ((rl or {}).get(key) or {}).get("used_percentage")
+        if isinstance(used, (int, float)):
+            parts.append(f"{'5h' if key == 'five_hour' else '7d'} {used:.0f}%")
+    print(" ".join(parts))
+    return 0
+
+
+def claude_limit_warning():
+    """A warning for the Claude Code hooks, once per window, reset and level (the warning
+    level, then 95 %), from the status line's record. Empty when nothing is new."""
+    res = limits_claude()
+    if res.get("error") or not res["windows"]:
+        return ""
+    warn = limit_warn()
+    state_file = os.path.join(limits_dir(), "claude-limits-warned.json")
+    try:
+        with open(state_file) as f:
+            warned = json.load(f)
+    except (OSError, ValueError):
+        warned = {}
+    hot = []
+    for w in res["windows"]:
+        level = 95 if w["used"] >= 95 else warn if w["used"] >= warn else 0
+        key = f"{w['name']}:{w.get('resets_at')}"
+        if level and warned.get(key, 0) < level:
+            warned[key] = level
+            hot.append(f"{w['name']} window {w['used']:.0f} % used" +
+                       (f" ({fmt_reset(w.get('resets_at'))})" if w.get("resets_at") else ""))
+    if not hot:
+        return ""
+    with contextlib.suppress(OSError):
+        atomic_write(state_file, json.dumps({k: v for k, v in warned.items()
+                                             if k.split(":")[1] in ("None", "") or
+                                             float(k.split(":")[1]) > time.time()}) + "\n")
+    return ("Usage limit: Claude's " + " and ".join(hot) + ". If you orchestrate, don't wait until it "
+            "stops you: dispatch the remaining work to codex or gemini (get_limits shows their headroom), "
+            "call write_handoff, and tell the user which CLI can take over.")
 
 
 # ---------------------------------------------------------------------------
@@ -1571,6 +1895,10 @@ TOOLS = [
      "props": {"task_id": _p("string", "Only this task's runs"),
                "status": _p("string", "running, done, failed, timeout, cancelled, lost")},
      "required": [], "ro": True},
+    {"name": "get_limits", "description": "How much of each coding CLI's 5-hour and weekly usage window is "
+     "used (claude, codex, agy), with reset times. Check it when you start orchestrating and before you "
+     "dispatch a batch of work: route work away from a CLI that is close to its limit, and hand over "
+     "early (write_handoff) when it is your own.", "props": {}, "required": [], "ro": True, "noproj": True},
     {"name": "wait_runs", "description": "Wait until a worker run ends (done, failed, timeout, lost) or "
      "checks in, then return the events with what still runs and needs attention. Returns at once when "
      "there are unseen events or no worker runs. Use it instead of polling get_run. New events also come "
@@ -1699,6 +2027,8 @@ class McpServer:
             lines = [f"{'* ' if d == cur else '  '}{stored_prefix(d)}  {d}" for d in found]
             return (f"Current project: {stored_prefix(cur)} ({cur})\n\nProjects with orchestration state (* = current):\n"
                     + ("\n".join(lines) or "  none"))
+        if name == "get_limits":
+            return fmt_limits(collect_limits())
         if name == "use_project":
             d = resolve_project(a["project"], self.bases())
             self.selected = d
@@ -1880,6 +2210,8 @@ def main(argv=None):
     p = sub.add_parser("events"); p.add_argument("--peek", action="store_true")
     p = sub.add_parser("wait"); p.add_argument("-t", "--timeout", type=float, default=600)
     p = sub.add_parser("hook"); p.add_argument("--wait", action="store_true")
+    p = sub.add_parser("limits"); p.add_argument("--json", action="store_true")
+    sub.add_parser("statusline")
     sub.add_parser("mcp")
     p = sub.add_parser("register"); p.add_argument("clients", nargs="*", default=["claude", "codex", "agy"])
     p.add_argument("--codex-config"); p.add_argument("--command", default=os.path.abspath(sys.argv[0]))
@@ -1899,6 +2231,12 @@ def main(argv=None):
         return 0
     if a.cmd == "hook":
         return run_hook(wait=a.wait)
+    if a.cmd == "statusline":
+        return run_statusline()
+    if a.cmd == "limits":
+        found = collect_limits()
+        print(json.dumps(found, indent=2) if a.json else fmt_limits(found))
+        return 0
     if a.cmd == "register":
         for m in register(a.clients, a.command, a.codex_config):
             print(m)

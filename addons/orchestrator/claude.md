@@ -20,7 +20,9 @@ or to `claude[:model]`, `codex[:model]`, `gemini[:model]`), review finished runs
 the task to done, record decisions with `add_decision`, and call `write_handoff` before
 you stop, so that any other model can take over. Reports to the user (your final
 message, the Matrix reports room) are a short summary and the artifact's link only;
-details, tables, logs and reviews go into an artifact. You are told when a worker ends,
+details, tables, logs and reviews go into an artifact. `get_limits` shows how much of each CLI's 5-hour and weekly usage window is used: check
+it before a batch of work, route work away from a CLI close to its limit, and hand over
+early (`write_handoff`) when it is your own. You are told when a worker ends,
 fails, is lost or still runs after a while: these worker events come after the results
 of the `agents` tools and, in Claude Code, from hooks that also wake you when you have
 stopped; handle them first. `wait_runs` waits for the next one; don't poll `get_run`. A new project starts with `agents init`
