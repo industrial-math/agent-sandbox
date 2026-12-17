@@ -176,6 +176,7 @@ run ids stay as they are.
 | `get_run`, `list_runs` | A run's status and the end of its output; all runs |
 | `cancel_run` | Stop a running worker and everything it started; its task goes back to `todo` |
 | `wait_runs` | Wait (up to 110 s) for the next worker event; returns at once if there are unseen events or nothing runs |
+| `get_limits` | How much of each CLI's 5-hour and weekly usage window is used, with reset times (see [Usage limits](#usage-limits)) |
 
 Notes, decisions and handoffs are signed with the client's name (`claude-code`,
 `codex-mcp-client`, ...), so you can see which model wrote what.
@@ -263,7 +264,41 @@ review every finished run, so that no task stays in `review`; find out why runs 
 were lost; check the result (and a PR's description) before `done`; dispatch instead of
 implementing; report to the user with a short summary and the artifact's link only
 (details go into an [artifact](claude-code.md#artifacts), the reports room stays short);
-tell the user what still runs before ending a turn, and `write_handoff` before stopping.
+check the [usage limits](#usage-limits) before a batch of work and hand over early when
+the orchestrator's own CLI is close to one; tell the user what still runs before ending a
+turn, and `write_handoff` before stopping.
+
+## Usage limits
+
+When the orchestrator's own plan hits its 5-hour or weekly limit, everything stops, even
+though Codex or Gemini workers could have carried on. To hand over in time, the
+orchestrator has to see the limits before it hits them. `get_limits` (or
+`agents limits [--json]`) shows, for each CLI installed here, how much of each window is
+used and when it resets:
+
+```text
+Usage limits of the coding CLIs (5-hour and weekly windows, resets in local time):
+- claude: 5h 83 % used (resets 20:45), weekly 41 % used (resets Mon 21 Dec 08:05); recorded by the status line 2 min ago
+- codex: 5h 12 % used (resets 19:45), weekly 85 % used (resets Sat 19 Dec 11:00)
+- agy:
+    group: Gemini Pro, limit: weekly, remaining: 62%
+
+At or above 80 %: claude 5h, codex weekly. Route new work to a CLI with headroom. ...
+```
+
+Where the numbers come from:
+
+| CLI | Source |
+|---|---|
+| Codex | `codex app-server`, request `account/rateLimits/read`: the same numbers as `/status` in the TUI (primary window 5 hours, secondary weekly). Needs a ChatGPT login; an API key has no such windows. |
+| Antigravity | `agy usage --json` (agy 1.5.22 or later), the same as `/usage` in the TUI. Its rows are shown as `agy` prints them. Not available with a Gemini API key. |
+| Claude Code | There is no command for it outside the interactive `/usage`. Claude Code passes `rate_limits` (5 hours and 7 days, claude.ai plans only) to its status line, so the add-on makes `agents statusline` the status line in the managed settings. It records the numbers and then runs your own status line from `~/.claude/settings.json` unchanged (or prints `5h 42% 7d 10%`). The record is as fresh as the last reply of an interactive session; workers (`claude -p`) don't update it. |
+
+The Claude Code hooks also warn the orchestrator when a Claude window reaches 80 % and
+again at 95 % (once per window and level): dispatch the rest to Codex or Gemini, write
+the handoff and tell you which CLI can take over. `AGENTS_LIMIT_WARN` changes the 80,
+`AGENTS_LIMIT_TIMEOUT` (20 seconds) limits the wait for each CLI's answer, and
+`AGENTS_STATUSLINE=off` leaves the status line alone (then `limits` has no Claude numbers).
 
 ### Workers don't talk to you
 
@@ -350,6 +385,7 @@ agents handoff write - < notes.md
 agents run cheap -t T3                         # worker in the foreground
 agents runs; agents run-show <run>; agents cancel <run>
 agents events [--peek]; agents wait -t 600     # worker events; wait for the next one
+agents limits [--json]                         # 5-hour and weekly usage of claude, codex, agy
 ```
 
 ## Troubleshooting

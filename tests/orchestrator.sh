@@ -142,7 +142,7 @@ check "initialize: server name" "$(head -1 <<< "$out" | jq -r .result.serverInfo
 check "initialize: protocol echoed" "$(head -1 <<< "$out" | jq -r .result.protocolVersion)" "2025-06-18"
 check "no answer to notifications" "$(wc -l <<< "$out" | tr -d ' ')" "2"
 tools=$(sed -n 2p <<< "$out" | jq -r '[.result.tools[].name] | join(" ")')
-check "tools" "$tools" "list_projects use_project init_project set_project_id get_briefing list_tasks get_task add_task update_task add_decision list_decisions read_handoff write_handoff dispatch get_run cancel_run list_runs wait_runs"
+check "tools" "$tools" "list_projects use_project init_project set_project_id get_briefing list_tasks get_task add_task update_task add_decision list_decisions read_handoff write_handoff dispatch get_run cancel_run list_runs get_limits wait_runs"
 out=$(mcp "$INIT" \
     "$(call 2 add_task '{"title":"From MCP","next_step":"go"}')" \
     "$(call 3 update_task '{"id":"T13","status":"done","note":"finished"}')" \
@@ -460,6 +460,71 @@ ev run slow:listen -t T6 --bg > /dev/null; rid=$(jq -r '.tasks[5].runs[-1]' "$E/
 sleep 1; hin UserPromptSubmit | hk > /dev/null; sleep 2.5
 check "a prompt typed in the terminal ends the listener quietly" "$(cat "$TMP/code" 2> /dev/null)" "0"
 ev cancel "$rid" > /dev/null
+
+# --- usage limits: codex app-server, agy usage, Claude's status line ------------
+export XDG_CACHE_HOME=$TMP/cache
+F=$TMP/fakebin && mkdir -p "$F"
+cat > "$F/codex" <<'PY'
+#!/usr/bin/env python3
+# Stand-in for `codex app-server`: answers initialize and account/rateLimits/read
+import json, sys, time
+assert sys.argv[1:] == ["app-server"], sys.argv
+now = int(time.time())
+for line in sys.stdin:
+    m = json.loads(line)
+    assert "jsonrpc" not in m
+    if m.get("method") == "initialize":
+        print(json.dumps({"id": m["id"], "result": {"userAgent": "fake"}}), flush=True)
+    elif m.get("method") == "account/rateLimits/read":
+        win = lambda u, mins: {"usedPercent": u, "windowDurationMins": mins, "resetsAt": now + 3600}
+        print(json.dumps({"method": "account/updated", "params": {}}), flush=True)
+        print(json.dumps({"id": m["id"], "result": {"ordinaryUsageAllowed": True, "rateLimits": {},
+              "rateLimitsByLimitId": {
+                  "codex": {"limitId": "codex", "primary": win(12, 300), "secondary": win(85, 10080)},
+                  "spark": {"limitId": "spark", "limitName": "Spark", "primary": win(3, 300), "secondary": None}}}}),
+              flush=True)
+PY
+cat > "$F/agy" <<'SH'
+#!/bin/sh
+[ "$1 $2" = "usage --json" ] || exit 9
+echo '{"quotas": [{"group": "Gemini Pro", "limit": "5h", "remaining": "40%", "resets": "17:00"}]}'
+SH
+chmod +x "$F/codex" "$F/agy"
+lim() { PATH=$F:/usr/bin:/bin "$A" limits "$@"; }
+out=$(lim)
+has "limits: codex 5h" "$out" "codex: 5h 12 % used (resets"
+has "limits: codex weekly" "$out" "weekly 85 % used"
+has "limits: other codex buckets" "$out" "Spark 5h 3 % used"
+has "limits: agy rows as they come" "$out" "group: Gemini Pro, limit: 5h, remaining: 40%"
+has "limits: a window above 80 % is named" "$out" "At or above 80 %: codex weekly"
+check "limits: no claude without claude or a record" "$(grep -c '^- claude' <<< "$out")" "0"
+check "limits --json" "$(lim --json | jq -r '.[0].backend, .[0].windows[1].used' | tr '\n' ' ')" "codex 85.0 "
+check "limits: nothing installed" "$(PATH=/usr/bin:/bin "$A" limits)" "No coding CLI (claude, codex, agy) is installed here."
+printf '#!/bin/sh\nsleep 30\n' > "$F/codex"
+has "limits: a codex that hangs times out" "$(PATH=$F:/usr/bin:/bin AGENTS_LIMIT_TIMEOUT=1 "$A" limits)" "codex: no answer"
+# The status line records Claude's windows and prints a short line (or the user's own)
+sl() { jq -nc --argjson f "$1" --argjson w "$2" --argjson r "$(( $(date +%s) + 7200 ))" \
+    '{model: {display_name: "Opus"}, rate_limits: {five_hour: {used_percentage: $f, resets_at: $r}, seven_day: {used_percentage: $w, resets_at: ($r + 86400)}}}'; }
+check "statusline: default line" "$(sl 42 10 | HOME=$TMP/nohome "$A" statusline)" "[Opus] 5h 42% 7d 10%"
+check "statusline: recorded" "$(jq -r .rate_limits.five_hour.used_percentage "$XDG_CACHE_HOME/agents/claude-limits.json")" "42"
+mkdir -p "$TMP/slhome/.claude" && echo '{"statusLine": {"type": "command", "command": "jq -r .model.display_name | tr a-z A-Z"}}' > "$TMP/slhome/.claude/settings.json"
+check "statusline: the user's own status line" "$(sl 50 10 | HOME=$TMP/slhome "$A" statusline)" "OPUS"
+check "statusline: survives junk" "$(echo nope | HOME=$TMP/nohome "$A" statusline; echo "rc=$?")" "
+rc=0"
+has "limits: claude from the record" "$(PATH=/usr/bin:/bin "$A" limits)" "claude: 5h 50 % used (resets .*), weekly 10 % used .*recorded by the status line 0 min ago"
+# The hooks warn once per window and level
+ev events > /dev/null
+sl 86 10 | HOME=$TMP/nohome "$A" statusline > /dev/null
+out=$(hin PostToolUse mcp__agents__list_tasks | hk | jq -r .hookSpecificOutput.additionalContext)
+has "hook: a Claude window above 80 % warns" "$out" "Usage limit: Claude's 5h window 86 % used"
+has "hook: and says what to do" "$out" "write_handoff"
+check "hook: only once per level" "$(hin PostToolUse | hk)" ""
+sl 96 10 | HOME=$TMP/nohome "$A" statusline > /dev/null
+has "hook: again at 95 %" "$(hin UserPromptSubmit | hk | jq -r .hookSpecificOutput.additionalContext)" "5h window 96 % used"
+out=$(evmcp "$INIT" "$(call 2 get_limits '{}')")
+has "MCP get_limits" "$(sed -n 2p <<< "$out" | jq -r '.result.content[0].text')" "claude: 5h 96 % used"
+has "the checklist has the limits" "$(ev brief)" "get_limits"
+unset XDG_CACHE_HOME
 
 # --- registration in the CLIs' configs ------------------------------------------
 H=$TMP/home && mkdir -p "$H/.claude"

@@ -13,6 +13,9 @@ secrets here. Quadlet: `~agent-sandbox/.config/agent-sandbox/<name>/sandbox.env`
 | `XVFB_RESOLUTION` | `1920x1080x24` | Size of the virtual display. |
 | `AGENTS_MCP_CLIENTS` | `claude codex agy` | orchestrator add-on: the CLIs its `agents` MCP server is registered with at start, or `none`. |
 | `AGENTS_HOOKS` | `on` | orchestrator add-on: `off` leaves out the Claude Code hooks that pass worker events to the orchestrator. |
+| `AGENTS_STATUSLINE` | `on` | orchestrator add-on: `off` leaves out the Claude Code status line that records Claude's 5-hour and weekly usage for `agents limits`. |
+| `AGENTS_LIMIT_WARN` | `80` | orchestrator add-on: percent of a usage window at which `agents limits` and the Claude Code hooks warn the orchestrator. |
+| `AGENTS_LIMIT_TIMEOUT` | `20` | orchestrator add-on: seconds `agents limits` waits for each CLI's answer. |
 | `AGENTS_WAIT_TIMEOUT` | `14400` | orchestrator add-on: seconds the Stop hook waits at most for a worker event before it lets Claude sleep. |
 | `KEEP_GROUPS` | | `1` keeps the host user's supplementary groups (set by the AMD GPU drop-in for `video`/`render`). |
 

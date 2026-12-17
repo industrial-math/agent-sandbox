@@ -11,6 +11,10 @@
 # events to the orchestrator: `agents hook` on SessionStart, UserPromptSubmit and
 # PostToolUse, and `agents hook --wait` on Stop in the background (asyncRewake), which
 # wakes Claude when a worker ends. AGENTS_HOOKS=off (sandbox.env) leaves them out.
+# It also makes `agents statusline` Claude Code's status line, which records Claude's
+# 5-hour and weekly usage for `agents limits` and then prints the user's own status line
+# (~/.claude/settings.json) unchanged. AGENTS_STATUSLINE=off leaves it out; a status
+# line that someone else put into the managed settings is kept.
 # Never fails the container start.
 orchestrator_setup() {
     local d=/opt/agent-sandbox/addons/orchestrator bin=/opt/agent-sandbox/bin/agents src
@@ -63,6 +67,17 @@ orchestrator_hooks() {
         return 0
     fi
     install -m 0644 "$tmp" "$settings"
+    # The status line: ours, unless it is turned off or the managed settings have another
+    if jq --arg c "$bin statusline" --arg off "${AGENTS_STATUSLINE:-on}" '
+        if ($off | ascii_downcase | IN("off", "none", "0", "no", "false")) then
+            if (.statusLine.command // "") == $c then del(.statusLine) else . end
+        elif (.statusLine == null) or ((.statusLine.command // "") == $c) then
+            .statusLine = {type: "command", command: $c, padding: 0}
+        else . end' "$settings" > "$tmp"; then
+        install -m 0644 "$tmp" "$settings"
+    else
+        echo "WARN: orchestrator: could not set the Claude Code status line in $settings." >&2
+    fi
     rm -f "$tmp"
     case "${AGENTS_HOOKS:-on}" in
         [Oo][Ff][Ff]|[Nn][Oo][Nn][Ee]|0|[Nn][Oo]|[Ff][Aa][Ll][Ss][Ee]) echo "orchestrator: Claude Code hooks off (AGENTS_HOOKS)" ;;
