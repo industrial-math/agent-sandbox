@@ -13,6 +13,12 @@ slurm fetch <jobid>                 # copy the job's *.jld2 files to data/<jobid
 slurm cancel <jobid>
 ```
 
+Script arguments after `--` reach the script verbatim; quote them as usual
+(`-- --label "run 2" 'f(x)=x^2' ""`). Arguments are limited to about 64 KB in total: pass
+larger input as a file in the project. If `slurm` says the gateway must be reinstalled
+(`unknown option 'argenc=b64'`), tell the user and meanwhile use only plain arguments
+(`[A-Za-z0-9._/=:,+@-]`).
+
 Resources are set only through `time=` (minutes), `gpus=`, `gputype=`, `cpus=`, `mem=`
 (GB), `partition=`; `#SBATCH` lines are ignored. Jobs run offline: install everything with
 `slurm instantiate` first. Respect the limits from `slurm info`, and wait at least a minute
