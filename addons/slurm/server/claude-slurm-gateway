@@ -6,7 +6,7 @@
 #
 # The requested command arrives in $SSH_ORIGINAL_COMMAND and is parsed here
 # (never passed to a shell). Allowed:
-#   sync        <project>                       tar.gz on stdin -> project copy
+#   sync        <project>                       tar.gz on stdin -> project copy (keeps manifests from instantiate)
 #   instantiate <project> [env...]              Julia deps into the gateway's depot (root + env_* folders)
 #   submit      <project> <script.sh> [time=MIN] [gpus=N] [gputype=T] [cpus=N] [mem=GB] [partition=P] [argenc=b64] [-- args...]
 #   fetch       <jobid> [glob]                  tar.gz of the job's result files (default *.jld2) on stdout
@@ -231,8 +231,39 @@ sync)
         target=$(readlink -f "$l" || true)
         case "$target" in "$new"|"$new"/*) ;; *) echo "gateway: removed symlink ${l#"$new"/} -> outside" >&2; rm -f "$l" ;; esac
     done < <(find "$new" -type l -print0)
+    nfiles=$(find "$new" -type f | wc -l)
+    # Keep the manifests `instantiate` wrote into the old copy (package repos usually
+    # don't commit theirs, and offline jobs need them): for each folder of the upload
+    # with a Project.toml (., env_*, test, docs, ...), carry the old manifests over if
+    # the upload has none there and Project.toml is byte-identical (changed = stale:
+    # dropped, the next `instantiate` resolves again). Never through symlinks: the
+    # folders come from find (doesn't follow them) and only regular files are copied.
+    kept=() dropped=()
+    if [ -d "$dir" ] && [ ! -L "$dir" ]; then
+        while IFS= read -r -d '' p; do
+            rel=${p#"$new"/}; rel=${rel%Project.toml}; rel=${rel%/}   # "" = project root
+            nd=$new${rel:+/$rel}; od=$dir${rel:+/$rel}
+            [ -d "$od" ] && [ ! -L "$od" ] || continue
+            old=()
+            for f in "$od"/Manifest.toml "$od"/Manifest-v*.toml "$od"/JuliaManifest.toml "$od"/JuliaManifest-v*.toml; do
+                if [ -f "$f" ] && [ ! -L "$f" ]; then old+=("$f"); fi
+            done
+            [ ${#old[@]} -gt 0 ] || continue
+            sent=
+            for f in "$nd"/Manifest.toml "$nd"/Manifest-v*.toml "$nd"/JuliaManifest.toml "$nd"/JuliaManifest-v*.toml; do
+                if [ -e "$f" ] || [ -L "$f" ]; then sent=1; fi
+            done
+            [ -z "$sent" ] || continue                               # the client's manifest wins
+            if [ -f "$od/Project.toml" ] && [ ! -L "$od/Project.toml" ] && cmp -s "$od/Project.toml" "$p"; then
+                for f in "${old[@]}"; do cp -p -- "$f" "$nd/" && kept+=("${rel:+$rel/}${f##*/}"); done
+            else
+                for f in "${old[@]}"; do dropped+=("${rel:+$rel/}${f##*/}"); done
+            fi
+        done < <(find "$new" -mindepth 1 -maxdepth 2 -name Project.toml -type f -print0 | LC_ALL=C sort -z)
+    fi
     rm -rf "$dir"; mv "$new" "$dir"
-    echo "gateway: synced $(find "$dir" -type f | wc -l) files to ${ARGV[0]}"
+    [ ${#dropped[@]} -eq 0 ] || echo "gateway: dropped ${dropped[*]}: Project.toml changed, run instantiate again" >&2
+    echo "gateway: synced $nfiles files to ${ARGV[0]}${kept[*]:+ (kept manifests: ${kept[*]})}"
     ;;
 
 instantiate)
