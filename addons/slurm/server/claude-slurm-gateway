@@ -8,7 +8,7 @@
 # (never passed to a shell). Allowed:
 #   sync        <project>                       tar.gz on stdin -> project copy
 #   instantiate <project> [env...]              Julia deps into the gateway's depot (root + env_* folders)
-#   submit      <project> <script.sh> [time=MIN] [gpus=N] [gputype=T] [cpus=N] [mem=GB] [partition=P] [-- args...]
+#   submit      <project> <script.sh> [time=MIN] [gpus=N] [gputype=T] [cpus=N] [mem=GB] [partition=P] [argenc=b64] [-- args...]
 #   fetch       <jobid> [glob]                  tar.gz of the job's result files (default *.jld2) on stdout
 #   status      [project]                       queue + recent jobs (gateway jobs only)
 #   log         <jobid> [lines]                 tail of a gateway job's output
@@ -20,6 +20,10 @@
 # the script are ignored), and which runs the script with bash, or inside
 # Apptainer when APPTAINER_IMAGE is set (then the job sees only the project and
 # the depot: no home, no Slurm, no Munge, so it can't submit further jobs).
+#
+# Script arguments with other characters (spaces, quotes, newlines, empty) come
+# from the client as b64:<base64url without padding> after argenc=b64; they are
+# decoded here and written into the wrapper only through printf %q, never eval'd.
 set -euo pipefail
 umask 077
 
@@ -93,6 +97,19 @@ project_dir() {
     echo "$BASE/projects/$1"
 }
 is_uint() { [[ "$1" =~ ^[0-9]+$ ]]; }
+# decode_arg TOKEN: "b64:<base64url, no padding>" -> REPLY (exact bytes, incl. trailing
+# newlines). Strict: canonical encoding only, no NUL bytes (bash strings can't hold them).
+decode_arg() {
+    local p=${1#b64:} s n
+    [[ "$p" =~ ^[A-Za-z0-9_-]*$ ]] || die "invalid b64: argument '$1'"
+    s=$(tr '_-' '/+' <<< "$p"); while [ $(( ${#s} % 4 )) -ne 0 ]; do s+='='; done
+    printf '%s' "$s" | base64 -d > /dev/null 2>&1 || die "invalid b64: argument '$1'"
+    n=$(printf '%s' "$s" | base64 -d | tr -d '\0' | wc -c)
+    [ "$n" -eq "$(printf '%s' "$s" | base64 -d | wc -c)" ] || die "script argument '$1' contains a NUL byte"
+    REPLY=$(printf '%s' "$s" | base64 -d; echo x); REPLY=${REPLY%x}
+    [ "$(printf '%s' "$REPLY" | base64 -w0 | tr '/+' '_-' | tr -d '=')" = "$p" ] \
+        || die "invalid b64: argument '$1' (not canonical base64url without padding)"
+}
 own_job() {   # job id submitted by this gateway?
     [[ "${1:-}" =~ ^[0-9]+$ ]] || die "invalid job id '${1:-}'"
     awk -F'\t' -v j="$1" '$1 == j {f=1} END {exit !f}' "$BASE/jobs.tsv" \
@@ -243,7 +260,7 @@ submit)
         || die "submit needs a script path inside the project, got '$script'"
     [ -f "$dir/$script" ] || die "no such file in project: $script"
 
-    time=$MAX_TIME_MIN gpus=0 cpus=1 mem=4 partition= gputype=
+    time=$MAX_TIME_MIN gpus=0 cpus=1 mem=4 partition= gputype= argenc=
     rest=("${ARGV[@]:2}"); args=()
     while [ ${#rest[@]} -gt 0 ]; do
         a=${rest[0]}; rest=("${rest[@]:1}")
@@ -254,11 +271,19 @@ submit)
             cpus=*)      cpus=${a#*=} ;;
             mem=*)       mem=${a#*=} ;;
             partition=*) partition=${a#*=} ;;
+            argenc=b64)  argenc=b64 ;;
             --)          args=("${rest[@]}"); break ;;
             *)           die "unknown option '$a' (use key=value, script args after --)" ;;
         esac
     done
     for v in time gpus cpus mem; do is_uint "${!v}" || die "$v must be a whole number"; done
+    # Only with argenc=b64, only after --: without it, b64:... stays literal (older clients)
+    if [ "$argenc" = b64 ]; then
+        for i in "${!args[@]}"; do
+            [[ "${args[$i]}" == b64:* ]] || continue
+            decode_arg "${args[$i]}"; args[$i]=$REPLY
+        done
+    fi
     if [ -n "$gputype" ]; then
         [ "$gpus" -ge 1 ] || die "gputype= needs gpus>=1"
         [[ " $GPU_TYPES " == *" $gputype "* ]] || die "gputype '$gputype' not allowed (allowed: ${GPU_TYPES:-none})"
@@ -408,6 +433,7 @@ info)
     echo "CPU partitions: ${PARTITIONS:-<cluster default>}${DEFAULT_PARTITION:+ (default $DEFAULT_PARTITION)}"
     echo "GPU partitions: $GPU_PARTITIONS (default $DEFAULT_GPU_PARTITION; auto = cluster routes the job)"
     echo "GPU types allowed (gputype=): ${GPU_TYPES:-none}"
+    echo "Features: argenc=b64"
     echo "GPU types on the cluster: $( { sinfo -h -o '%G' 2>/dev/null || true; } | tr ',' '\n' | grep -o 'gpu:[A-Za-z0-9_.-]*:' | cut -d: -f2 | sort -u | paste -sd' ' -)"
     if [ -n "$APPTAINER_IMAGE" ]; then echo "Mode: apptainer ($APPTAINER_IMAGE)"
     else echo "Mode: plain bash (job runs unconfined with your account's rights)"; fi
