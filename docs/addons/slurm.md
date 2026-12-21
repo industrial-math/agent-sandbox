@@ -37,7 +37,8 @@ files next to `deploy/compose/compose.yaml` (`slurm-ssh/`, `slurm.env`).
 3. Enable the add-on: `setup.sh … --addon slurm` or, for an existing instance, `setup.sh add-addon <name> slurm` (Quadlet) or
    `-f ../../addons/slurm/compose.yaml` (Compose). Fill in `slurm.env` (`SLURM_HOST`,
    `SLURM_USER`) and restart. The gateway allowlists `SLURM_HOST` by itself (set
-   `SLURM_PRIVATE_IP` too if the login node has a private address).
+   `SLURM_PRIVATE_IP` too if the login node has a private address). Optionally set
+   `SLURM_ENV_PATH` (see [Julia environments](#julia-environments-and-manifests)).
 
 ### Runs on scratch
 
@@ -73,13 +74,37 @@ slurm fetch <jobid>                  # *.jld2 from the job's run folder -> data/
 Jobs run offline (`JULIA_PKG_OFFLINE=true`), so the packages must already be in the
 gateway's depot: run `slurm instantiate` first, then `slurm run`/`submit`.
 
+A project has its root environment (`./Project.toml`) and any number of extra ones in
+folders named `env_<name>`. These live at the project root by default. To keep the root
+tidy, put them into a folder and set `SLURM_ENV_PATH` in `slurm.env` (a path relative to
+the project root, default `.`):
+
+```bash
+SLURM_ENV_PATH=envs      # envs/env_cuda/Project.toml, envs/env_plots/Project.toml, ...
+```
+
+- `slurm instantiate` sets up the root environment plus every `env_*` with a
+  `Project.toml` in that folder. `slurm instantiate env_cuda .` takes names relative to
+  the folder (`env_cuda`, not `envs/env_cuda`); `.` is always the root environment.
+- A job script picks its environment by path, e.g.
+  `julia --project=envs/env_cuda scripts/run.jl`.
+- The value must be a folder inside the project: parts of `[A-Za-z0-9._-]` separated by
+  `/`, no `.` or `..` parts, not starting with `-` or `/`. `slurm` rejects anything else
+  before contacting the cluster. The gateway checks it again and never follows a
+  symlink in the path or in an environment folder.
+- With the default, `slurm` sends exactly the same requests as before. Otherwise it
+  sends `instantiate <project> envpath=<path> [names...]`, which needs a gateway from
+  the same release (`slurm info` shows `Features: ... envpath`); an older one rejects it
+  (`'envpath=envs' is not . or env_<name>`) and `slurm` points to the reinstall.
+
 `slurm sync` uploads the git-tracked and untracked files plus the manifests
-(`Manifest.toml`, `Manifest-v*.toml`, `JuliaManifest.toml`) of `.`, `env_*`, `test` and
-`docs` if they exist locally, even when `.gitignore` excludes them. Package repos usually
+(`Manifest.toml`, `Manifest-v*.toml`, `JuliaManifest.toml`) of `.`, `env_*` (in
+`SLURM_ENV_PATH`), `test` and `docs` if they exist locally, even when `.gitignore`
+excludes them. Package repos usually
 have no manifest, so `instantiate` resolves one on the cluster and writes it into the
 gateway's copy of the project. Each sync replaces that copy, and the gateway carries
-those manifests over into the new upload, for every folder with a `Project.toml` (the
-root and one level below), when:
+those manifests over into the new upload, for every folder with a `Project.toml` (at any
+depth, so `envs/env_x` too), when:
 
 - the upload has no manifest of its own in that folder (an uploaded manifest always
   wins), and
@@ -88,7 +113,7 @@ root and one level below), when:
   `slurm instantiate` resolves again.
 
 `slurm sync` lists what it kept (`kept manifests: Manifest.toml env_a/Manifest.toml`).
-Only regular files are copied, never through symlinks. Each job's snapshot is a copy of
+Only regular files are copied, never through symlinks (in the folder or on the way to it). Each job's snapshot is a copy of
 the project at submit time, manifests included.
 
 ### Script arguments
@@ -120,6 +145,9 @@ the project.
     sync, so `slurm run` right after `slurm instantiate` fails offline with "Package X is
     required but does not seem to be installed". Reinstalling fixes that; `slurm sync`
     then reports `kept manifests: ...`.
+
+    `SLURM_ENV_PATH` (anything but `.`) also needs the current gateway: an older one
+    rejects `envpath=` and doesn't keep the manifests below `envs/env_*` across syncs.
 
 `example-project-CLAUDE.md` is a project `CLAUDE.md` for a "run simulations and check
 results" workspace that decides between local runs and the cluster.
