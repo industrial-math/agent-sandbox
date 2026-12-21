@@ -76,14 +76,16 @@ do_sync() {
           for d in . env_* test docs; do
               [ -f "$d/Project.toml" ] || continue
               for f in "$d"/Manifest.toml "$d"/Manifest-v*.toml "$d"/JuliaManifest.toml "$d"/LocalPreferences.toml; do
-                  [ -f "$f" ] && printf '%s\0' "${f#./}"
+                  # if, not `[ -f ] && printf`: a missing last file must not become the
+                  # loop's status, which pipefail turns into a failed sync
+                  if [ -f "$f" ]; then printf '%s\0' "${f#./}"; fi
               done
           done
         } | sort -zu \
             | while IFS= read -r -d '' f; do
                   # data/<jobid>/ = results fetched back from the cluster: never upload them again
                   [[ "$f" =~ ^data/[0-9]+(\.part)?/ || "$f" == data/.fetch-* ]] && continue
-                  [ -e "$f" ] && printf '%s\0' "$f"
+                  if [ -e "$f" ]; then printf '%s\0' "$f"; fi   # deleted tracked files
               done \
             | tar --null -T - -cz
     else
