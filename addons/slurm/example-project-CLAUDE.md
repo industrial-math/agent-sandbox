@@ -49,7 +49,7 @@ You only have access through a restricted gateway. Available commands (run insid
 
 ```bash
 slurm info                          # current limits (time, GPUs, CPUs, mem, max parallel jobs): check before submitting
-slurm instantiate                   # install deps on the cluster; needed after Project/Manifest changes
+slurm instantiate                   # install deps on the cluster: before the first run, and after Project.toml changes
 slurm run hpc/job.sh time=60 gpus=1 cpus=8 mem=16 -- <args>   # sync code + submit
 slurm status                        # your jobs
 slurm log <jobid> 200               # last 200 lines of a job's output
