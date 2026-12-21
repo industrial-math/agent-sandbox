@@ -87,7 +87,7 @@ config() {
 # run_job: runs the generated job script like Slurm would; RUN = its run dir
 run_job() {
     local w; w=$(cat "$TMP/wrapper" 2>/dev/null) || { RUN=; return 1; }
-    RUN=$(ls -d "$TMP/base/runs/"proj-* | tail -n 1)
+    RUN=$(ls -d "$TMP/base/runs/$SLURM_PROJECT"-* | tail -n 1)
     rm -f "$RUN/args.bin"
     (cd "$TMP" && SLURM_JOB_ID=4242 bash "$w")
 }
@@ -162,12 +162,16 @@ contains "info advertises argenc=b64" "$OUT" "Features: argenc=b64"
 # (offline) needs it in its snapshot.
 cat > "$TMP/bin/julia-stub" <<'JL'
 #!/usr/bin/env bash
-# julia --project=. -e CODE [env...]: writes <env>/Manifest.toml like Pkg.instantiate
+# julia --project=. -e CODE [env...]: writes <env>/Manifest.toml like Pkg.instantiate,
+# env_* relative to $CLAUDE_SLURM_ENV_PATH (default .), . = the project root
 while [ $# -gt 0 ] && [ "$1" != -e ]; do shift; done; shift 2
-envs=("$@")
-if [ ${#envs[@]} -eq 0 ]; then
+ep=${CLAUDE_SLURM_ENV_PATH:-.}
+echo "ep=${CLAUDE_SLURM_ENV_PATH-<unset>} args=$*" >> "$STUB_DIR/julia.log"
+envs=()
+for e; do if [ "$e" = . ] || [ "$ep" = . ]; then envs+=("$e"); else envs+=("$ep/$e"); fi; done
+if [ $# -eq 0 ]; then
     [ -f Project.toml ] && envs+=(.)
-    for d in env_*; do [ -f "$d/Project.toml" ] && envs+=("$d"); done
+    for d in "$ep"/env_*; do [ -f "$d/Project.toml" ] && envs+=("${d#./}"); done
 fi
 for e in "${envs[@]}"; do
     echo "# resolved by stub for $e" > "$e/Manifest.toml"
@@ -255,6 +259,124 @@ check "manifest: symlinks: sync exit 0" "$RC" 0
 hasnt "manifest: symlinked old manifest not carried" "$PD/Manifest.toml"
 hasnt "manifest: manifest behind a symlinked old dir not carried" "$PD/env_a/Manifest.toml"
 has "manifest: test manifest still kept" "$PD/test/Manifest.toml" "stub for test"
+
+# --- SLURM_ENV_PATH: env_* folders in envs/ (instantiate envpath=envs)
+cp "$TMP/bin/julia-stub" "$TMP/bin/julia"   # apptainer mode runs `julia` inside the image
+E=$TMP/eproj
+mkdir -p "$E/envs/env_a" "$E/envs/env_b" "$E/env_c" "$E/test"
+git -C "$E" init -q
+printf 'Manifest.toml\n' > "$E/.gitignore"
+printf 'name = "E"\n[deps]\nA = "1"\n' > "$E/Project.toml"
+printf '[deps]\nB = "1"\n' > "$E/envs/env_a/Project.toml"
+printf '[deps]\nC = "1"\n' > "$E/envs/env_b/Project.toml"
+printf '[deps]\nD = "1"\n' > "$E/env_c/Project.toml"
+printf '[deps]\nT = "1"\n' > "$E/test/Project.toml"
+printf 'ls -R > files.txt\n' > "$E/job.sh"
+export SLURM_WORKSPACE=$E SLURM_PROJECT=eproj
+PE=$TMP/base/projects/eproj
+econfig() {   # MODE
+    config "$1"; rm -f "$TMP/julia.log"
+    [ "$1" = plain ] && echo "JULIA=$TMP/bin/julia-stub" >> "$CLAUDE_SLURM_CONFIG"
+    return 0
+}
+manifests() { (cd "$PE" && find . -name Manifest.toml | sed 's|^\./||' | LC_ALL=C sort | paste -sd' ' -); }
+for mode in plain apptainer; do
+    econfig "$mode"
+    OUT=$(SLURM_ENV_PATH=envs "$S" instantiate 2>&1); RC=$?
+    check "envpath $mode: default instantiate exit 0" "$RC" 0
+    check "envpath $mode: envpath=envs on the wire" "$(tail -n 1 "$TMP/ssh.log")" "instantiate eproj envpath=envs"
+    check "envpath $mode: julia gets the path, no names" "$(cat "$TMP/julia.log" 2>/dev/null)" "ep=envs args="
+    contains "envpath $mode: root + envs/env_* discovered" "$OUT" "==== ok: . envs/env_a envs/env_b"
+    check "envpath $mode: manifests written" "$(manifests)" \
+        "Manifest.toml envs/env_a/Manifest.toml envs/env_b/Manifest.toml test/Manifest.toml"
+    if [ "$mode" = apptainer ]; then
+        contains "envpath $mode: ran through apptainer" "$(cat "$TMP/apptainer.log" 2>/dev/null)" apptainer
+    fi
+    econfig "$mode"
+    OUT=$(SLURM_ENV_PATH=envs "$S" instantiate env_b . 2>&1); RC=$?
+    check "envpath $mode: explicit names exit 0" "$RC" 0
+    check "envpath $mode: explicit names relative to the path" "$(cat "$TMP/julia.log" 2>/dev/null)" "ep=envs args=env_b ."
+    check "envpath $mode: only those instantiated" "$(manifests)" "Manifest.toml envs/env_b/Manifest.toml test/Manifest.toml"
+    econfig "$mode"
+    OUT=$("$S" instantiate env_c 2>&1); RC=$?
+    check "envpath $mode: default path: exit 0" "$RC" 0
+    check "envpath $mode: default path: request unchanged" "$(tail -n 1 "$TMP/ssh.log")" "instantiate eproj env_c"
+    check "envpath $mode: default path: env_c at the root" "$(manifests)" "env_c/Manifest.toml"
+done
+
+# manifests under envs/ survive the next sync, and reach the job
+econfig plain
+SLURM_ENV_PATH=envs "$S" instantiate >/dev/null 2>&1
+OUT=$(SLURM_ENV_PATH=envs "$S" run job.sh time=5 2>&1); RC=$?
+check "envpath: run exit 0" "$RC" 0
+contains "envpath: sync keeps the manifests under envs/" "$OUT" \
+    "kept manifests: Manifest.toml envs/env_a/Manifest.toml envs/env_b/Manifest.toml test/Manifest.toml"
+run_job; check "envpath: job exit 0" "$?" 0
+has "envpath: run snapshot has envs/env_a's manifest" "$RUN/envs/env_a/Manifest.toml" "stub for envs/env_a"
+printf '[deps]\nB = "1"\nX = "2"\n' > "$E/envs/env_a/Project.toml"
+OUT=$("$S" sync 2>&1)
+contains "envpath: changed envs/env_a/Project.toml: dropped" "$OUT" "dropped envs/env_a/Manifest.toml"
+hasnt "envpath: changed envs/env_a/Project.toml: manifest gone" "$PE/envs/env_a/Manifest.toml"
+has "envpath: envs/env_b manifest kept" "$PE/envs/env_b/Manifest.toml" "stub for envs/env_b"
+printf '[deps]\nB = "1"\n' > "$E/envs/env_a/Project.toml"
+# a symlinked folder on the way in the old copy: nothing carried through it
+SLURM_ENV_PATH=envs "$S" instantiate >/dev/null 2>&1
+mkdir -p "$TMP/outside/env_a"; cp "$E/envs/env_a/Project.toml" "$TMP/outside/env_a/"
+echo outside > "$TMP/outside/env_a/Manifest.toml"
+rm -rf "$PE/envs"; ln -s "$TMP/outside" "$PE/envs"
+OUT=$("$S" sync 2>&1); RC=$?
+check "envpath: symlinked old envs/: sync exit 0" "$RC" 0
+hasnt "envpath: symlinked old envs/: nothing carried" "$PE/envs/env_a/Manifest.toml"
+
+# gateway directly: envpath= validation and symlinks
+econfig plain
+"$S" sync >/dev/null 2>&1
+for bad in /abs ../x envs/.. envs/../envs a//b ./envs envs/. -x envs/-x '' .. ; do
+    rm -f "$TMP/julia.log"
+    gwd instantiate eproj "envpath=$bad"
+    check "envpath '$bad': rejected" "$RC" 2
+    contains "envpath '$bad': message" "$OUT" "invalid envpath"
+    [ -f "$TMP/julia.log" ] && fail "envpath '$bad': julia not run" || ok "envpath '$bad': julia not run"
+done
+gwd instantiate eproj env_a envpath=envs
+check "envpath after a name: rejected" "$RC" 2
+gwd instantiate eproj envpath=envs envpath=envs
+check "envpath twice: rejected" "$RC" 2
+gwd instantiate eproj envpath=envs envs/env_a
+check "name with the path: rejected" "$RC" 2
+contains "name with the path: message names the path" "$OUT" "relative to envs"
+gwd instantiate eproj envpath=envs env_zz
+check "missing env: rejected" "$RC" 2
+contains "missing env: message names the path" "$OUT" "envs/env_zz"
+gwd instantiate eproj envpath=nope
+check "missing envpath folder: root only, exit 0" "$RC" 0
+contains "missing envpath folder: root instantiated" "$OUT" "==== ok: ."
+gwd instantiate eproj envpath=. env_c
+check "envpath=. is the default" "$RC" 0
+check "envpath=. : julia gets ." "$(tail -n 1 "$TMP/julia.log")" "ep=. args=env_c"
+gwd info
+contains "info advertises envpath" "$OUT" "envpath"
+# symlinks: the path itself, a part of it, or an env folder pointing outside
+rm -f "$TMP/julia.log"
+ln -s "$TMP/outside" "$PE/out"
+gwd instantiate eproj envpath=out
+check "symlinked envpath (outside): rejected" "$RC" 2
+contains "symlinked envpath: message" "$OUT" "symlink"
+ln -s envs "$PE/inside"
+gwd instantiate eproj envpath=inside
+check "symlinked envpath (inside): rejected" "$RC" 2
+mkdir -p "$PE/sub"; ln -s "$TMP/outside" "$PE/sub/deep"
+gwd instantiate eproj envpath=sub/deep
+check "symlinked envpath part: rejected" "$RC" 2
+ln -s "$TMP/outside/env_a" "$PE/envs/env_x"
+gwd instantiate eproj envpath=envs env_x
+check "env folder symlinked outside: rejected" "$RC" 2
+ln -s "$TMP/outside/env_a" "$PE/env_y"
+gwd instantiate eproj env_y
+check "root env folder symlinked outside: rejected" "$RC" 2
+[ -f "$TMP/julia.log" ] && fail "symlinks: julia never ran" "$(cat "$TMP/julia.log")" || ok "symlinks: julia never ran"
+check "symlinks: outside manifest untouched" "$(cat "$TMP/outside/env_a/Manifest.toml")" outside
+export SLURM_PROJECT=proj
 
 echo
 if [ "$fails" -eq 0 ]; then echo "all slurm gateway tests passed"; else echo "$fails slurm gateway test(s) failed"; fi

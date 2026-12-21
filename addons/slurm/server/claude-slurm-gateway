@@ -7,7 +7,7 @@
 # The requested command arrives in $SSH_ORIGINAL_COMMAND and is parsed here
 # (never passed to a shell). Allowed:
 #   sync        <project>                       tar.gz on stdin -> project copy (keeps manifests from instantiate)
-#   instantiate <project> [env...]              Julia deps into the gateway's depot (root + env_* folders)
+#   instantiate <project> [envpath=P] [env...]  Julia deps into the gateway's depot (root + P/env_* folders, P default .)
 #   submit      <project> <script.sh> [time=MIN] [gpus=N] [gputype=T] [cpus=N] [mem=GB] [partition=P] [argenc=b64] [-- args...]
 #   fetch       <jobid> [glob]                  tar.gz of the job's result files (default *.jld2) on stdout
 #   status      [project]                       queue + recent jobs (gateway jobs only)
@@ -97,6 +97,25 @@ project_dir() {
     echo "$BASE/projects/$1"
 }
 is_uint() { [[ "$1" =~ ^[0-9]+$ ]]; }
+# envpath= of instantiate: a folder relative to the project root, "." or parts of
+# [A-Za-z0-9._-] (not starting with -) separated by /, no . or .. parts
+valid_envpath() {
+    [ "$1" = . ] && return 0
+    [[ "$1" =~ ^[A-Za-z0-9._][A-Za-z0-9._-]*(/[A-Za-z0-9._][A-Za-z0-9._-]*)*$ ]] || return 1
+    [[ "/$1/" != */./* && "/$1/" != */../* ]]
+}
+# no_symlink DIR REL: dies unless every existing part of DIR/REL is a real (non-symlink)
+# file or folder: paths given by the client are never followed out of (or around in) the project
+no_symlink() {
+    local d=$1 part rest=$2/
+    while [ -n "$rest" ]; do
+        part=${rest%%/*}; rest=${rest#*/}
+        [ "$part" = . ] && continue
+        d=$d/$part
+        [ -L "$d" ] && die "instantiate: ${d#"$1"/} is a symlink; symlinks are not followed"
+        [ -e "$d" ] || return 0
+    done
+}
 # decode_arg TOKEN: "b64:<base64url, no padding>" -> REPLY (exact bytes, incl. trailing
 # newlines). Strict: canonical encoding only, no NUL bytes (bash strings can't hold them).
 decode_arg() {
@@ -182,14 +201,18 @@ apptainer_cmd() {
 
 INSTANTIATE_JL='
 using Pkg
-# ARGS: environments to set up ("." = project root, env_* = sub-environments).
-# Empty -> the root (if it has a Project.toml) plus every env_*/Project.toml.
+# ARGS: environments to set up ("." = project root, env_* = sub-environments in the
+# folder CLAUDE_SLURM_ENV_PATH, default ".", relative to the project root).
+# Empty -> the root (if it has a Project.toml) plus every env_*/Project.toml there.
 root = pwd()
+envpath = get(ENV, "CLAUDE_SLURM_ENV_PATH", ".")
+inpath(d) = d == "." || envpath == "." ? d : envpath * "/" * d
 envs = isempty(ARGS) ?
     vcat(isfile("Project.toml") ? ["."] : String[],
-         sort([d for d in readdir() if startswith(d, "env_") && isfile(joinpath(d, "Project.toml"))])) :
-    ARGS
-isempty(envs) && error("no Project.toml in the project root and no env_*/Project.toml")
+         sort([inpath(d) for d in (isdir(envpath) ? readdir(envpath) : String[])
+               if startswith(d, "env_") && isfile(joinpath(envpath, d, "Project.toml"))])) :
+    map(inpath, ARGS)
+isempty(envs) && error("no Project.toml in the project root and no $(inpath("env_*"))/Project.toml")
 failed = String[]
 for env in envs
     isfile(joinpath(root, env, "Project.toml")) || (println(stderr, "gateway: $env has no Project.toml"); push!(failed, env); continue)
@@ -234,16 +257,18 @@ sync)
     nfiles=$(find "$new" -type f | wc -l)
     # Keep the manifests `instantiate` wrote into the old copy (package repos usually
     # don't commit theirs, and offline jobs need them): for each folder of the upload
-    # with a Project.toml (., env_*, test, docs, ...), carry the old manifests over if
-    # the upload has none there and Project.toml is byte-identical (changed = stale:
-    # dropped, the next `instantiate` resolves again). Never through symlinks: the
-    # folders come from find (doesn't follow them) and only regular files are copied.
+    # with a Project.toml at any depth (., env_*, envs/env_*, test, docs, ...), carry the
+    # old manifests over if the upload has none there and Project.toml is byte-identical
+    # (changed = stale: dropped, the next `instantiate` resolves again). Never through
+    # symlinks: the folders come from find (doesn't follow them), the old folder must
+    # resolve to itself (no symlink on the way) and only regular files are copied.
     kept=() dropped=()
     if [ -d "$dir" ] && [ ! -L "$dir" ]; then
+        realdir=$(readlink -f "$dir")
         while IFS= read -r -d '' p; do
             rel=${p#"$new"/}; rel=${rel%Project.toml}; rel=${rel%/}   # "" = project root
             nd=$new${rel:+/$rel}; od=$dir${rel:+/$rel}
-            [ -d "$od" ] && [ ! -L "$od" ] || continue
+            [ -d "$od" ] && [ ! -L "$od" ] && [ "$(readlink -f "$od")" = "$realdir${rel:+/$rel}" ] || continue
             old=()
             for f in "$od"/Manifest.toml "$od"/Manifest-v*.toml "$od"/JuliaManifest.toml "$od"/JuliaManifest-v*.toml; do
                 if [ -f "$f" ] && [ ! -L "$f" ]; then old+=("$f"); fi
@@ -259,7 +284,7 @@ sync)
             else
                 for f in "${old[@]}"; do dropped+=("${rel:+$rel/}${f##*/}"); done
             fi
-        done < <(find "$new" -mindepth 1 -maxdepth 2 -name Project.toml -type f -print0 | LC_ALL=C sort -z)
+        done < <(find "$new" -mindepth 1 -name Project.toml -type f -print0 | LC_ALL=C sort -z)
     fi
     rm -rf "$dir"; mv "$new" "$dir"
     [ ${#dropped[@]} -eq 0 ] || echo "gateway: dropped ${dropped[*]}: Project.toml changed, run instantiate again" >&2
@@ -268,18 +293,36 @@ sync)
 
 instantiate)
     dir=$(project_dir "${ARGV[0]:-}"); [ -d "$dir" ] || die "sync first"
-    envs=("${ARGV[@]:1}")
+    # [envpath=P] first, then names relative to P (. = the project root). Older
+    # gateways reject envpath= as a name, so a client relying on it fails loudly.
+    envpath=. envs=() seen=
+    for e in "${ARGV[@]:1}"; do
+        case "$e" in
+            envpath=*)
+                [ -z "$seen" ] && [ ${#envs[@]} -eq 0 ] || die "instantiate: envpath= must come once, before the environment names"
+                envpath=${e#envpath=}; seen=1
+                valid_envpath "$envpath" || die "instantiate: invalid envpath '$envpath' (a folder relative to the project root: parts of [A-Za-z0-9._-] separated by /, no . or .. parts)"
+                ;;
+            *)  envs+=("$e") ;;
+        esac
+    done
+    no_symlink "$dir" "$envpath"
+    [ ! -e "$dir/$envpath" ] || [ -d "$dir/$envpath" ] || die "instantiate: envpath '$envpath' is not a folder"
     for e in "${envs[@]}"; do
-        [[ "$e" == . || "$e" =~ ^env_[A-Za-z0-9_.-]+$ && "$e" != *..* ]] || die "instantiate: '$e' is not . or env_<name>"
+        [[ "$e" == . || "$e" =~ ^env_[A-Za-z0-9_.-]+$ && "$e" != *..* ]] \
+            || die "instantiate: '$e' is not . or env_<name>${seen:+ (names are relative to $envpath)}"
+        [ "$e" = . ] && rel=. || rel=$envpath/$e
+        no_symlink "$dir" "$rel"
+        [ -f "$dir/$rel/Project.toml" ] || die "instantiate: no ${rel#./}/Project.toml in the project"
     done
     exec 9>"$BASE/.instantiate.lock"; flock -w 600 9 || die "another instantiate is running"
     itmp=$(mktemp -d "$BASE/tmp/instantiate.XXXXXX")
     trap 'rm -rf "$itmp"' EXIT
     if [ -n "$APPTAINER_IMAGE" ]; then
-        eval "timeout $TIMEOUT_SETUP $(apptainer_cmd "$dir" "$(printf %q "$itmp")" env JULIA_DEPOT_PATH=/depot JULIA_PKG_SERVER="$PKG_SERVER" julia --project=/work -e "$INSTANTIATE_JL" "${envs[@]}")"
+        eval "timeout $TIMEOUT_SETUP $(apptainer_cmd "$dir" "$(printf %q "$itmp")" env JULIA_DEPOT_PATH=/depot JULIA_PKG_SERVER="$PKG_SERVER" CLAUDE_SLURM_ENV_PATH="$envpath" julia --project=/work -e "$INSTANTIATE_JL" "${envs[@]}")"
     else
         # Login shell so `module` from JOB_SETUP works
-        JOB_SETUP="$JOB_SETUP" JULIA="$JULIA" JULIA_DEPOT_PATH="$BASE/depot" JULIA_PKG_SERVER="$PKG_SERVER" TMPDIR="$itmp" \
+        JOB_SETUP="$JOB_SETUP" JULIA="$JULIA" CLAUDE_SLURM_ENV_PATH="$envpath" JULIA_DEPOT_PATH="$BASE/depot" JULIA_PKG_SERVER="$PKG_SERVER" TMPDIR="$itmp" \
             timeout "$TIMEOUT_SETUP" bash -lc 'eval "$JOB_SETUP"; cd "$1" || exit 1; jl=$2; shift 2; exec "$JULIA" --project=. -e "$jl" "$@"' _ "$dir" "$INSTANTIATE_JL" "${envs[@]}"
     fi
     ;;
@@ -464,7 +507,7 @@ info)
     echo "CPU partitions: ${PARTITIONS:-<cluster default>}${DEFAULT_PARTITION:+ (default $DEFAULT_PARTITION)}"
     echo "GPU partitions: $GPU_PARTITIONS (default $DEFAULT_GPU_PARTITION; auto = cluster routes the job)"
     echo "GPU types allowed (gputype=): ${GPU_TYPES:-none}"
-    echo "Features: argenc=b64"
+    echo "Features: argenc=b64 envpath"
     echo "GPU types on the cluster: $( { sinfo -h -o '%G' 2>/dev/null || true; } | tr ',' '\n' | grep -o 'gpu:[A-Za-z0-9_.-]*:' | cut -d: -f2 | sort -u | paste -sd' ' -)"
     if [ -n "$APPTAINER_IMAGE" ]; then echo "Mode: apptainer ($APPTAINER_IMAGE)"
     else echo "Mode: plain bash (job runs unconfined with your account's rights)"; fi
