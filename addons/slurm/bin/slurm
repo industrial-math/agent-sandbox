@@ -2,7 +2,8 @@
 # slurm: run jobs from this project on the HPC cluster via the restricted gateway.
 #
 #   slurm sync                          upload the project (git-tracked + untracked, not ignored)
-#   slurm instantiate [env_x ...]       install Julia deps on the cluster (root + all env_* by default)
+#   slurm instantiate [env_x ...]       install Julia deps on the cluster (root + all env_* by default;
+#                                       env_x relative to SLURM_ENV_PATH, . = the root project)
 #   slurm submit <script.sh> [time=MIN] [gpus=N] [gputype=T] [cpus=N] [mem=GB] [partition=P] [-- args...]
 #   slurm run <script.sh> [...]         sync + submit
 #   slurm fetch <jobid>... [--pattern GLOB]   copy result files (default *.jld2) to <project>/data/<jobid>/
@@ -15,6 +16,7 @@
 # Jobs run offline: `slurm instantiate` first, then `slurm run`/`submit`. The
 # cluster keeps the manifests instantiate wrote across syncs while Project.toml
 # stays the same; after changing a Project.toml, run `slurm instantiate` again.
+# SLURM_ENV_PATH (default .): folder of the env_* environments inside the project.
 set -euo pipefail
 
 : "${SLURM_HOST:?SLURM_HOST is not set}"
@@ -35,7 +37,27 @@ gw() {
         -o ServerAliveInterval=30 -o ConnectTimeout=15 \
         "$SLURM_USER@$SLURM_HOST" "$@"
 }
-usage() { sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'; }
+
+# SLURM_ENV_PATH: the folder (relative to the project root) holding the env_*
+# environments, e.g. envs -> envs/env_x/Project.toml. Default . (env_* at the root);
+# the root project itself always stays at the root. Trailing slashes are dropped.
+# Parts of [A-Za-z0-9._-], not starting with -, no . or .. parts, no absolute path.
+EP=.
+env_path() {
+    local p=${SLURM_ENV_PATH:-.}
+    while [[ "$p" == ?*/ ]]; do p=${p%/}; done
+    if [ "$p" != . ] && { [[ ! "$p" =~ ^[A-Za-z0-9._][A-Za-z0-9._-]*(/[A-Za-z0-9._][A-Za-z0-9._-]*)*$ ]] \
+                         || [[ "/$p/" == */./* || "/$p/" == */../* ]]; }; then
+        echo "slurm: invalid SLURM_ENV_PATH=$(printf %q "${SLURM_ENV_PATH:-}"): use a folder inside the project," >&2
+        echo "slurm: relative to its root, e.g. envs (parts of [A-Za-z0-9._-] separated by /, no . or .. parts)." >&2
+        exit 2
+    fi
+    EP=$p
+    if [ "$EP" != . ] && [ ! -d "$TOP/$EP" ]; then
+        echo "slurm: warning: SLURM_ENV_PATH=$EP: no such folder in the project, so no env_* environments" >&2
+    fi
+}
 
 # The gateway gets one whitespace-separated command line and accepts only tokens of
 # [A-Za-z0-9._/=:,+@-]. Script arguments (after --) outside that set, empty ones and
@@ -77,6 +99,14 @@ submit_hint() {   # $1 = exit status of gw_submit
     fi
     return "$1"
 }
+instantiate_hint() {   # $1 = exit status of gw instantiate
+    if [ "$1" -ne 0 ] && [ "$EP" != . ]; then
+        echo "slurm: this request sent envpath=$EP (SLURM_ENV_PATH). If the gateway said" >&2
+        echo "slurm: \"'envpath=$EP' is not . or env_<name>\", it is older and must be reinstalled on the cluster" >&2
+        echo "slurm: (addons/slurm/server/install-slurm.sh); until then keep the env_* folders at the project root." >&2
+    fi
+    return "$1"
+}
 
 do_fetch() {
     local pattern="" ids=() id dest n tmp rc=0
@@ -112,6 +142,7 @@ do_fetch() {
 }
 
 do_sync() {
+    env_path
     cd "${SLURM_WORKSPACE:-$PWD}"
     if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
         cd "$(git rev-parse --show-toplevel)"
@@ -119,7 +150,7 @@ do_sync() {
         # files even when .gitignore excludes them (Manifest.toml often is): without the
         # manifest the cluster would resolve its own, possibly different, versions.
         { git ls-files -co --exclude-standard -z
-          for d in . env_* test docs; do
+          for d in . "$EP"/env_* test docs; do
               [ -f "$d/Project.toml" ] || continue
               for f in "$d"/Manifest.toml "$d"/Manifest-v*.toml "$d"/JuliaManifest.toml "$d"/LocalPreferences.toml; do
                   # if, not `[ -f ] && printf`: a missing last file must not become the
@@ -142,7 +173,12 @@ do_sync() {
 cmd=${1:-help}; shift || true
 case "$cmd" in
     sync)          do_sync ;;
-    instantiate)   do_sync && gw instantiate "$PROJECT" "$@" ;;   # sync first: env_* must be on the cluster
+    instantiate)   # sync first: env_* must be on the cluster. envpath= only when not the default,
+                   # so default requests stay as before (and work with older gateways)
+                   do_sync || exit $?; rc=0
+                   if [ "$EP" = . ]; then gw instantiate "$PROJECT" "$@" || rc=$?
+                   else gw instantiate "$PROJECT" "envpath=$EP" "$@" || rc=$?; fi
+                   instantiate_hint "$rc" ;;
     submit)        rc=0; gw_submit "$@" || rc=$?; submit_hint "$rc" ;;
     run)           do_sync || exit $?; rc=0; gw_submit "$@" || rc=$?; submit_hint "$rc" ;;
     fetch)         do_fetch "$@" ;;

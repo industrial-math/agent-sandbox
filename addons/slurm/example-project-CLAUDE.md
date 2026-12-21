@@ -66,6 +66,11 @@ slurm cancel <jobid>
   `partition=gpuidle` usually starts within the hour but can be **preempted and requeued**:
   use it for short tests, and make long runs restartable. The log then contains every attempt.
   CPU jobs use the default CPU partition. `slurm info` lists what's allowed.
+- Julia environments: the root `Project.toml` plus `env_<name>/` folders, at the project root
+  or in the folder `SLURM_ENV_PATH` names (e.g. `envs/env_cuda/`; check
+  `echo "${SLURM_ENV_PATH:-.}"`). `slurm instantiate` sets up all of them;
+  `slurm instantiate env_cuda` only that one (names are relative to `SLURM_ENV_PATH`,
+  `.` is the root). A job script selects one with `julia --project=envs/env_cuda ...`.
 - The job script is a bash script inside the project. It runs with the project as working
   directory, **offline**: everything must be installed with `slurm instantiate` first.
   Template (`hpc/job.sh`):

@@ -19,6 +19,13 @@ larger input as a file in the project. If `slurm` says the gateway must be reins
 (`unknown option 'argenc=b64'`), tell the user and meanwhile use only plain arguments
 (`[A-Za-z0-9._/=:,+@-]`).
 
+Julia environments: the root `Project.toml` plus folders `env_<name>/`, which are at the
+project root unless `SLURM_ENV_PATH` (e.g. `envs`) puts them in a subfolder; check with
+`echo "${SLURM_ENV_PATH:-.}"`. `slurm instantiate env_x .` takes names relative to that
+folder (`.` is the root environment); a job script selects one by path, e.g.
+`julia --project=envs/env_x scripts/run.jl`. If `slurm` says the gateway must be
+reinstalled because of `envpath=`, tell the user.
+
 Resources are set only through `time=` (minutes), `gpus=`, `gputype=`, `cpus=`, `mem=`
 (GB), `partition=`; `#SBATCH` lines are ignored. Jobs run offline: install everything with
 `slurm instantiate` first, then `slurm run`. Later syncs keep the cluster's manifests as

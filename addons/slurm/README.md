@@ -7,4 +7,5 @@ site: [slurm](https://www.industrial-mathematics.org/agent-sandbox/addons/slurm/
 [docs/addons/slurm.md](../../docs/addons/slurm.md)).
 
 After updating the add-on, reinstall the gateway on the cluster (`server/install-slurm.sh`,
-it keeps the config): script arguments with spaces or quotes need the current gateway.
+it keeps the config): script arguments with spaces or quotes, and `SLURM_ENV_PATH` (env_*
+folders in a subfolder such as `envs/`), need the current gateway.

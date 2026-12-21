@@ -137,6 +137,67 @@ check "submit: too long: exit 2" "$RC" 2
 contains "submit: too long: message" "$OUT" "script arguments too long"
 check "submit: too long: nothing sent" "$CALLS" ""
 
+# --- SLURM_ENV_PATH: env_* folders below a subfolder (envs/), root project stays at .
+new_repo envpath
+mkdir -p "$P/envs/env_a" "$P/envs/env_b" "$P/env_c"
+echo '[deps]' > "$P/envs/env_a/Project.toml"
+echo m > "$P/envs/env_a/Manifest.toml"; echo p > "$P/envs/env_a/LocalPreferences.toml"
+echo '[deps]' > "$P/envs/env_b/Project.toml"   # no env files, sorted last in envs/
+echo '[deps]' > "$P/env_c/Project.toml"; echo m > "$P/env_c/Manifest.toml"
+echo m > "$P/Manifest.toml"
+for ep in envs envs/ envs//; do
+    export SLURM_ENV_PATH=$ep
+    run_slurm sync
+    check "env path '$ep': sync exit 0" "$RC" 0
+    check "env path '$ep': no output" "$OUT" ""
+    has   "env path '$ep': envs/env_a Manifest uploaded"         "$FILES" envs/env_a/Manifest.toml
+    has   "env path '$ep': envs/env_a LocalPreferences uploaded" "$FILES" envs/env_a/LocalPreferences.toml
+    has   "env path '$ep': envs/env_b Project uploaded"          "$FILES" envs/env_b/Project.toml
+    hasnt "env path '$ep': no envs/env_b Manifest"               "$FILES" envs/env_b/Manifest.toml
+    has   "env path '$ep': root Manifest still uploaded"         "$FILES" Manifest.toml
+    hasnt "env path '$ep': ignored env_c/ at the root not added" "$FILES" env_c/Manifest.toml
+    run_slurm instantiate env_a env_b
+    check "env path '$ep': instantiate exit 0" "$RC" 0
+    check "env path '$ep': envpath= before the names" "$CALLS" "sync proj
+instantiate proj envpath=envs env_a env_b"
+done
+run_slurm instantiate
+check "env path envs: instantiate without names" "$CALLS" "sync proj
+instantiate proj envpath=envs"
+run_slurm run job.sh time=5
+check "env path envs: run unchanged" "$CALLS" "sync proj
+submit proj job.sh time=5"
+# default (unset, empty or "."): env_* at the root, byte-identical requests
+for ep in unset '' . ./; do
+    if [ "$ep" = unset ]; then unset SLURM_ENV_PATH; else export SLURM_ENV_PATH=$ep; fi
+    run_slurm instantiate env_c
+    check "env path '$ep': instantiate exit 0" "$RC" 0
+    check "env path '$ep': request unchanged" "$CALLS" "sync proj
+instantiate proj env_c"
+    has   "env path '$ep': env_c Manifest uploaded"      "$FILES" env_c/Manifest.toml
+    hasnt "env path '$ep': envs/env_a Manifest not added" "$FILES" envs/env_a/Manifest.toml
+done
+# a folder that doesn't exist (yet): a warning, not an error
+export SLURM_ENV_PATH=nope
+run_slurm sync
+check "env path nope: sync exit 0" "$RC" 0
+contains "env path nope: warns" "$OUT" "SLURM_ENV_PATH=nope"
+# invalid values: clear error, nothing sent (no sync either)
+for bad in /abs ../x envs/.. a/../b ./envs envs/./x 'a b' -x envs/-x 'a;b' '*' $'a\nb'; do
+    export SLURM_ENV_PATH=$bad
+    run_slurm instantiate env_a
+    check "env path $(printf %q "$bad"): exit 2" "$RC" 2
+    contains "env path $(printf %q "$bad"): message" "$OUT" "SLURM_ENV_PATH"
+    check "env path $(printf %q "$bad"): nothing sent" "$CALLS" ""
+done
+export SLURM_ENV_PATH=../x
+run_slurm run job.sh
+check "invalid env path: run fails before sync" "$RC" 2
+check "invalid env path: run sends nothing" "$CALLS" ""
+run_slurm status
+check "invalid env path: status unaffected" "$RC" 0
+unset SLURM_ENV_PATH
+
 # --- a failing gateway still fails the command
 cat > "$TMP/bin/ssh" <<'SSH'
 #!/usr/bin/env bash
@@ -157,6 +218,19 @@ check "submit: old gateway: exit 2" "$RC" 2
 contains "submit: old gateway: reinstall hint" "$OUT" "must be reinstalled on the cluster"
 run_slurm submit job.sh -- plain
 if [[ "$OUT" == *reinstalled* ]]; then fail "submit: plain args failing: no hint"; else ok "submit: plain args failing: no hint"; fi
+# an old gateway rejecting envpath=: status passed on, with a hint
+cat > "$TMP/bin/ssh" <<'SSH'
+#!/usr/bin/env bash
+while [ $# -gt 0 ] && [[ "$1" != *@* ]]; do shift; done; shift
+[ "$1" = sync ] && { cat > /dev/null; echo "gateway: synced 3 files to proj"; exit 0; }
+echo "gateway: instantiate: '$3' is not . or env_<name>" >&2; exit 2
+SSH
+SLURM_ENV_PATH=envs run_slurm instantiate env_a
+check "instantiate: old gateway: exit 2" "$RC" 2
+contains "instantiate: old gateway: reinstall hint" "$OUT" "must be reinstalled on the cluster"
+contains "instantiate: old gateway: names the setting" "$OUT" "SLURM_ENV_PATH"
+run_slurm instantiate env_a
+if [[ "$OUT" == *reinstalled* ]]; then fail "instantiate: default path failing: no hint"; else ok "instantiate: default path failing: no hint"; fi
 
 echo
 if [ "$fails" -eq 0 ]; then echo "all slurm tests passed"; else echo "$fails slurm test(s) failed"; fi
