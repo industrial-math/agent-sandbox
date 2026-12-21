@@ -12,6 +12,9 @@
 # script are ignored). The script runs with the project as working directory.
 # Script arguments after -- may contain spaces, quotes or any other character
 # except NUL; they reach the script verbatim (quote them as usual in your shell).
+# Jobs run offline: `slurm instantiate` first, then `slurm run`/`submit`. The
+# cluster keeps the manifests instantiate wrote across syncs while Project.toml
+# stays the same; after changing a Project.toml, run `slurm instantiate` again.
 set -euo pipefail
 
 : "${SLURM_HOST:?SLURM_HOST is not set}"
@@ -32,7 +35,7 @@ gw() {
         -o ServerAliveInterval=30 -o ConnectTimeout=15 \
         "$SLURM_USER@$SLURM_HOST" "$@"
 }
-usage() { sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; }
 
 # The gateway gets one whitespace-separated command line and accepts only tokens of
 # [A-Za-z0-9._/=:,+@-]. Script arguments (after --) outside that set, empty ones and

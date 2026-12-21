@@ -68,6 +68,29 @@ slurm status ; slurm log <jobid>
 slurm fetch <jobid>                  # *.jld2 from the job's run folder -> data/<jobid>/
 ```
 
+### Julia environments and manifests
+
+Jobs run offline (`JULIA_PKG_OFFLINE=true`), so the packages must already be in the
+gateway's depot: run `slurm instantiate` first, then `slurm run`/`submit`.
+
+`slurm sync` uploads the git-tracked and untracked files plus the manifests
+(`Manifest.toml`, `Manifest-v*.toml`, `JuliaManifest.toml`) of `.`, `env_*`, `test` and
+`docs` if they exist locally, even when `.gitignore` excludes them. Package repos usually
+have no manifest, so `instantiate` resolves one on the cluster and writes it into the
+gateway's copy of the project. Each sync replaces that copy, and the gateway carries
+those manifests over into the new upload, for every folder with a `Project.toml` (the
+root and one level below), when:
+
+- the upload has no manifest of its own in that folder (an uploaded manifest always
+  wins), and
+- the folder's `Project.toml` is byte-identical to the old one. A changed `Project.toml`
+  makes the manifest stale: it is dropped (`slurm sync` says so), and the next
+  `slurm instantiate` resolves again.
+
+`slurm sync` lists what it kept (`kept manifests: Manifest.toml env_a/Manifest.toml`).
+Only regular files are copied, never through symlinks. Each job's snapshot is a copy of
+the project at submit time, manifests included.
+
 ### Script arguments
 
 Everything after `--` goes to the script as its arguments, verbatim: spaces, quotes,
@@ -92,6 +115,11 @@ the project.
     `~/.local/bin/claude-slurm-gateway` and keeps your config. An older gateway still
     accepts plain arguments; with quoted ones it fails with
     `unknown option 'argenc=b64'`, and `slurm` points to the reinstall.
+
+    Gateways before the manifest fix lose the manifests `instantiate` wrote at the next
+    sync, so `slurm run` right after `slurm instantiate` fails offline with "Package X is
+    required but does not seem to be installed". Reinstalling fixes that; `slurm sync`
+    then reports `kept manifests: ...`.
 
 `example-project-CLAUDE.md` is a project `CLAUDE.md` for a "run simulations and check
 results" workspace that decides between local runs and the cluster.
