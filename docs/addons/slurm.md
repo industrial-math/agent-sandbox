@@ -68,5 +68,30 @@ slurm status ; slurm log <jobid>
 slurm fetch <jobid>                  # *.jld2 from the job's run folder -> data/<jobid>/
 ```
 
+### Script arguments
+
+Everything after `--` goes to the script as its arguments, verbatim: spaces, quotes,
+`$`, `*`, empty strings and newlines included. Quote them as usual in your shell:
+
+```bash
+slurm run scripts/sweep.sh time=30 -- --label "run 2" --expr 'f(x) = x^2' ""
+```
+
+The gateway reads a single command line of simple tokens (`[A-Za-z0-9._/=:,+@-]`), so
+`slurm` sends each argument outside that set (and empty ones, and ones starting with
+`b64:`) as `b64:<base64url without padding>`, adding the option `argenc=b64`. The
+gateway decodes them and writes them into the job only quoted (`printf %q`), never
+evaluated. Plain arguments are sent unchanged. An argument can't contain a NUL byte,
+and all arguments together are limited to about 64 KB; pass larger input as a file in
+the project.
+
+!!! warning "Reinstall the gateway after updating"
+    Quoted arguments need the gateway from the same release (`slurm info` shows
+    `Features: argenc=b64`). Copy the new `server/` to the login node and run
+    `./install-slurm.sh "<contents of id_ed25519.pub>"` again: it replaces
+    `~/.local/bin/claude-slurm-gateway` and keeps your config. An older gateway still
+    accepts plain arguments; with quoted ones it fails with
+    `unknown option 'argenc=b64'`, and `slurm` points to the reinstall.
+
 `example-project-CLAUDE.md` is a project `CLAUDE.md` for a "run simulations and check
 results" workspace that decides between local runs and the cluster.
