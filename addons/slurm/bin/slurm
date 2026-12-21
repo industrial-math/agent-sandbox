@@ -10,6 +10,8 @@
 #
 # Resources are set ONLY via the key=value options (#SBATCH lines in the
 # script are ignored). The script runs with the project as working directory.
+# Script arguments after -- may contain spaces, quotes or any other character
+# except NUL; they reach the script verbatim (quote them as usual in your shell).
 set -euo pipefail
 
 : "${SLURM_HOST:?SLURM_HOST is not set}"
@@ -30,7 +32,48 @@ gw() {
         -o ServerAliveInterval=30 -o ConnectTimeout=15 \
         "$SLURM_USER@$SLURM_HOST" "$@"
 }
-usage() { sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'; }
+
+# The gateway gets one whitespace-separated command line and accepts only tokens of
+# [A-Za-z0-9._/=:,+@-]. Script arguments (after --) outside that set, empty ones and
+# ones starting with b64: are sent as b64:<base64url without padding>, and the option
+# argenc=b64 before -- tells the gateway to decode them. Plain arguments go unchanged,
+# so a gateway without argenc support keeps working for them, and rejects argenc=b64
+# ("unknown option") instead of passing encoded text to the script.
+MAX_SUBMIT_BYTES=65536   # whole command line; Linux caps one env var (SSH_ORIGINAL_COMMAND) at 128 KiB
+ENCODED=0
+gw_submit() {
+    local out=() a enc=0 seen=0 len
+    for a in "$@"; do
+        if [ "$seen" = 1 ] && { [[ ! "$a" =~ ^[A-Za-z0-9._/=:,+@-]+$ ]] || [[ "$a" == b64:* ]]; }; then
+            out+=("b64:$(printf '%s' "$a" | base64 -w0 | tr '/+' '_-' | tr -d '=')"); enc=1
+        else
+            [ "$seen" = 0 ] && [ "$a" = -- ] && seen=1
+            out+=("$a")
+        fi
+    done
+    if [ "$enc" = 1 ]; then
+        ENCODED=1
+        for a in "${!out[@]}"; do   # argenc=b64 right before the first --
+            [ "${out[$a]}" = -- ] && { out=("${out[@]:0:$a}" argenc=b64 "${out[@]:$a}"); break; }
+        done
+    fi
+    len=$(printf '%s ' submit "$PROJECT" "${out[@]}" | wc -c)
+    if [ "$len" -gt "$MAX_SUBMIT_BYTES" ]; then
+        echo "slurm: script arguments too long ($len bytes on the gateway command line, max $MAX_SUBMIT_BYTES)." >&2
+        echo "slurm: put large input into a file in the project and pass its path instead." >&2
+        exit 2
+    fi
+    gw submit "$PROJECT" "${out[@]}"
+}
+submit_hint() {   # $1 = exit status of gw_submit
+    if [ "$1" -ne 0 ] && [ "$ENCODED" = 1 ]; then
+        echo "slurm: this submission sent encoded script arguments (argenc=b64). If the gateway said" >&2
+        echo "slurm: \"unknown option 'argenc=b64'\", it is older and must be reinstalled on the cluster" >&2
+        echo "slurm: (addons/slurm/server/install-slurm.sh); until then use only arguments of [A-Za-z0-9._/=:,+@-]." >&2
+    fi
+    return "$1"
+}
 
 do_fetch() {
     local pattern="" ids=() id dest n tmp rc=0
@@ -97,8 +140,8 @@ cmd=${1:-help}; shift || true
 case "$cmd" in
     sync)          do_sync ;;
     instantiate)   do_sync && gw instantiate "$PROJECT" "$@" ;;   # sync first: env_* must be on the cluster
-    submit)        gw submit "$PROJECT" "$@" ;;
-    run)           do_sync && gw submit "$PROJECT" "$@" ;;
+    submit)        rc=0; gw_submit "$@" || rc=$?; submit_hint "$rc" ;;
+    run)           do_sync || exit $?; rc=0; gw_submit "$@" || rc=$?; submit_hint "$rc" ;;
     fetch)         do_fetch "$@" ;;
     status)        gw status "$PROJECT" ;;
     log|cancel)    gw "$cmd" "$@" ;;
