@@ -31,6 +31,7 @@ ok()   { echo "ok    $1"; }
 fail() { echo "FAIL  $1${2:+: $2}"; fails=$((fails + 1)); }
 check() { if [ "$2" = "$3" ]; then ok "$1"; else fail "$1" "expected '$3', got '$2'"; fi; }
 has()   { if grep -qx -- "$3" <<< "$2"; then ok "$1"; else fail "$1" "no '$3' in: $(tr '\n' ' ' <<< "$2")"; fi; }
+contains() { if [[ "$2" == *"$3"* ]]; then ok "$1"; else fail "$1" "no '$3' in: $2"; fi; }
 hasnt() { if grep -qx -- "$3" <<< "$2"; then fail "$1" "unexpected '$3'"; else ok "$1"; fi; }
 git_() { git -c user.name=test -c user.email=test@test -c commit.gpgsign=false "$@"; }
 
@@ -114,6 +115,28 @@ run_slurm sync
 check "sync: with data/<jobid>/: exit 0" "$RC" 0
 hasnt "sync: data/<jobid>/ not uploaded" "$FILES" data/123/out.jld2
 
+# --- script arguments: plain ones unchanged, others as b64:<base64url> after argenc=b64
+new_repo args
+b64url() { printf '%s' "$1" | base64 -w0 | tr '/+' '_-' | tr -d '='; }
+run_slurm submit job.sh time=5 -- a plain-1.0 x=y,z:1+2@h/p
+check "submit: plain args: exit 0" "$RC" 0
+check "submit: plain args sent unchanged, no argenc" "$CALLS" "submit proj job.sh time=5 -- a plain-1.0 x=y,z:1+2@h/p"
+run_slurm submit job.sh time=5 -- a 'a b' '' "it's" $'x\ny' b64:lit '$HOME' $'\xfb\xff'
+check "submit: quoted args: exit 0" "$RC" 0
+check "submit: quoted args encoded, argenc=b64 before --" "$CALLS" \
+    "submit proj job.sh time=5 argenc=b64 -- a b64:YSBi b64: b64:$(b64url "it's") b64:$(b64url $'x\ny') b64:$(b64url b64:lit) b64:$(b64url '$HOME') b64:-_8"
+run_slurm submit job.sh -- b64:lit
+check "submit: a literal b64: argument alone is encoded too" "$CALLS" "submit proj job.sh argenc=b64 -- b64:$(b64url b64:lit)"
+run_slurm run job.sh -- 'a b'
+check "run: syncs, then submits encoded" "$CALLS" "sync proj
+submit proj job.sh argenc=b64 -- b64:YSBi"
+run_slurm submit job.sh time=5 -- x -- 'a b'
+check "submit: only the first -- starts script args" "$CALLS" "submit proj job.sh time=5 argenc=b64 -- x -- b64:YSBi"
+run_slurm submit job.sh -- "$(head -c 60000 /dev/zero | tr '\0' ' ')"
+check "submit: too long: exit 2" "$RC" 2
+contains "submit: too long: message" "$OUT" "script arguments too long"
+check "submit: too long: nothing sent" "$CALLS" ""
+
 # --- a failing gateway still fails the command
 cat > "$TMP/bin/ssh" <<'SSH'
 #!/usr/bin/env bash
@@ -124,6 +147,16 @@ run_slurm sync
 check "sync: gateway failure is passed on" "$RC" 5
 run_slurm run job.sh
 check "run: gateway failure on sync stops before submit" "$RC" 5
+# an old gateway rejecting argenc=b64: status passed on, with a hint
+cat > "$TMP/bin/ssh" <<'SSH'
+#!/usr/bin/env bash
+echo "gateway: unknown option 'argenc=b64' (use key=value, script args after --)" >&2; exit 2
+SSH
+run_slurm submit job.sh -- 'a b'
+check "submit: old gateway: exit 2" "$RC" 2
+contains "submit: old gateway: reinstall hint" "$OUT" "must be reinstalled on the cluster"
+run_slurm submit job.sh -- plain
+if [[ "$OUT" == *reinstalled* ]]; then fail "submit: plain args failing: no hint"; else ok "submit: plain args failing: no hint"; fi
 
 echo
 if [ "$fails" -eq 0 ]; then echo "all slurm tests passed"; else echo "$fails slurm test(s) failed"; fi
