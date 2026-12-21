@@ -13,6 +13,7 @@
 | `tests/smoke.sh` | Smoke test of an image against the gateway |
 | `tests/orchestrator.sh` | Tests of the orchestrator add-on's `agents` command and MCP server |
 | `tests/matrix.sh` | Tests of the matrix add-on against a mock homeserver (`tests/matrix-mock.py`) |
+| `tests/slurm.sh` | Tests of the slurm add-on's client with a stand-in `ssh` |
 | `docs/` | This site (Zensical) |
 
 ## CI
@@ -38,6 +39,7 @@ tests/smoke.sh node-utils localhost      # needs Docker
 ```bash
 tests/matrix.sh        # matrix add-on; needs bash, curl, jq, python3
 tests/orchestrator.sh  # orchestrator add-on; needs bash, git, jq, python3
+tests/slurm.sh         # slurm add-on client; needs bash, git, tar
 ```
 
 ## Documentation
