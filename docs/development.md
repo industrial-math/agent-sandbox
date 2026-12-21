@@ -23,7 +23,8 @@
 weekly and on demand. It smoke-tests each image against the gateway (`tests/smoke.sh`),
 pushes to `ghcr.io/<owner>`, merges multi-arch tags and signs them with cosign (keyless).
 Pull requests build and test without pushing. Its `addons` job runs the add-on tests
-that need no containers (`tests/matrix.sh`, `tests/orchestrator.sh`).
+that need no containers (`tests/matrix.sh`, `tests/orchestrator.sh`, `tests/slurm.sh`,
+`tests/slurm-gateway.sh`).
 
 `.forgejo/workflows/build.yml` is a manual test build for a Forgejo instance: it builds the
 flavors you pick and can push them to that instance's registry.

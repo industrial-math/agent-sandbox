@@ -47,6 +47,10 @@ jobs:
         run: tests/matrix.sh
       - name: orchestrator
         run: tests/orchestrator.sh
+      - name: slurm
+        run: tests/slurm.sh
+      - name: slurm gateway
+        run: tests/slurm-gateway.sh
 
   gateway:
     needs: versions
