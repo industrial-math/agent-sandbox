@@ -156,6 +156,106 @@ check "argenc=b64 with mixed args: decoded" "$(tr '\0' '|' < "$RUN/args.bin")" "
 gwd info
 contains "info advertises argenc=b64" "$OUT" "Features: argenc=b64"
 
+# --- Manifests written by `instantiate` survive the next `sync`
+# The project has no Manifest locally (gitignored, as in package repos); `instantiate`
+# on the cluster writes one (stub julia, plain mode); `run` syncs again and the job
+# (offline) needs it in its snapshot.
+cat > "$TMP/bin/julia-stub" <<'JL'
+#!/usr/bin/env bash
+# julia --project=. -e CODE [env...]: writes <env>/Manifest.toml like Pkg.instantiate
+while [ $# -gt 0 ] && [ "$1" != -e ]; do shift; done; shift 2
+envs=("$@")
+if [ ${#envs[@]} -eq 0 ]; then
+    [ -f Project.toml ] && envs+=(.)
+    for d in env_*; do [ -f "$d/Project.toml" ] && envs+=("$d"); done
+fi
+for e in "${envs[@]}"; do
+    echo "# resolved by stub for $e" > "$e/Manifest.toml"
+    [ "$e" = . ] && [ -f test/Project.toml ] && echo "# resolved by stub for test" > test/Manifest.toml
+done
+echo "==== ok: ${envs[*]}"
+JL
+chmod +x "$TMP/bin/julia-stub"
+M=$TMP/mproj
+mkdir -p "$M/env_a" "$M/test" "$M/docs"
+git -C "$M" init -q
+printf 'Manifest.toml\n' > "$M/.gitignore"
+printf 'name = "M"\n[deps]\nA = "1"\n' > "$M/Project.toml"
+printf '[deps]\nB = "1"\n' > "$M/env_a/Project.toml"
+printf '[deps]\nT = "1"\n' > "$M/test/Project.toml"
+printf '[deps]\nD = "1"\n' > "$M/docs/Project.toml"
+printf 'ls -R > files.txt\n' > "$M/job.sh"
+export SLURM_WORKSPACE=$M
+mconfig() { config plain; echo "JULIA=$TMP/bin/julia-stub" >> "$CLAUDE_SLURM_CONFIG"; }
+PD=$TMP/base/projects/proj
+has() {   # has NAME FILE CONTENT-SUBSTRING
+    if [ -f "$2" ] && [ ! -L "$2" ] && grep -q -- "$3" "$2"; then ok "$1"; else fail "$1" "$2: $(cat "$2" 2>&1)"; fi
+}
+hasnt() { if [ -e "$2" ] || [ -L "$2" ]; then fail "$1" "$2 exists"; else ok "$1"; fi; }
+
+mconfig
+OUT=$("$S" sync 2>&1); RC=$?
+check "manifest: first sync (no old project dir): exit 0" "$RC" 0
+hasnt "manifest: first sync: no manifest" "$PD/Manifest.toml"
+OUT=$("$S" instantiate 2>&1); RC=$?
+check "manifest: instantiate exit 0" "$RC" 0
+has "manifest: instantiate wrote the root manifest" "$PD/Manifest.toml" "stub for ."
+OUT=$("$S" run job.sh time=5 2>&1); RC=$?
+check "manifest: run exit 0" "$RC" 0
+contains "manifest: sync says which manifests were kept" "$OUT" "kept manifests: Manifest.toml env_a/Manifest.toml test/Manifest.toml"
+run_job; check "manifest: job exit 0" "$?" 0
+has "manifest: run snapshot has the root manifest" "$RUN/Manifest.toml" "stub for ."
+has "manifest: run snapshot has env_a's manifest" "$RUN/env_a/Manifest.toml" "stub for env_a"
+has "manifest: run snapshot has test's manifest" "$RUN/test/Manifest.toml" "stub for test"
+hasnt "manifest: none appears where instantiate wrote none (docs)" "$RUN/docs/Manifest.toml"
+
+# Project.toml changed: its manifest is stale and dropped; the others stay
+printf 'name = "M"\n[deps]\nA = "1"\nC = "2"\n' > "$M/Project.toml"
+OUT=$("$S" sync 2>&1); RC=$?
+check "manifest: changed Project.toml: sync exit 0" "$RC" 0
+hasnt "manifest: changed Project.toml: root manifest dropped" "$PD/Manifest.toml"
+has "manifest: changed Project.toml: env_a manifest kept" "$PD/env_a/Manifest.toml" "stub for env_a"
+contains "manifest: changed Project.toml: says so" "$OUT" "Project.toml changed"
+# ... and stays dropped on the next sync (no resurrection from an older copy)
+"$S" sync >/dev/null 2>&1
+hasnt "manifest: changed Project.toml: still dropped after another sync" "$PD/Manifest.toml"
+"$S" instantiate >/dev/null 2>&1
+has "manifest: re-instantiate writes it again" "$PD/Manifest.toml" "stub for ."
+
+# A manifest the client uploads wins (even when Project.toml is unchanged)
+printf '# from the client\n' > "$M/env_a/Manifest.toml"
+OUT=$("$S" sync 2>&1); RC=$?
+check "manifest: client manifest: sync exit 0" "$RC" 0
+has "manifest: client manifest wins" "$PD/env_a/Manifest.toml" "from the client"
+has "manifest: root manifest still kept" "$PD/Manifest.toml" "stub for ."
+rm -f "$M/env_a/Manifest.toml"
+# a versioned client manifest also counts: nothing carried over next to it
+printf '# versioned from the client\n' > "$M/Manifest-v1.11.toml"
+"$S" sync >/dev/null 2>&1
+has "manifest: versioned client manifest uploaded" "$PD/Manifest-v1.11.toml" "versioned from the client"
+hasnt "manifest: versioned client manifest: old Manifest.toml not mixed in" "$PD/Manifest.toml"
+rm -f "$M/Manifest-v1.11.toml"
+
+# env dir removed from the project: nothing carried into a recreated empty dir
+mconfig; "$S" instantiate >/dev/null 2>&1
+mv "$M/env_a" "$M/env_b"
+"$S" sync >/dev/null 2>&1
+hasnt "manifest: renamed env dir: old manifest not carried" "$PD/env_b/Manifest.toml"
+hasnt "manifest: renamed env dir: old dir gone" "$PD/env_a"
+mv "$M/env_b" "$M/env_a"
+
+# Symlinks are never followed or copied: an old Manifest.toml that is a symlink, and an
+# env dir that is a symlink, are not carried over
+mconfig; "$S" instantiate >/dev/null 2>&1
+rm -f "$PD/Manifest.toml"; ln -s "$TMP/secret" "$PD/Manifest.toml"; echo secret > "$TMP/secret"
+mkdir -p "$TMP/elsewhere"; echo outside > "$TMP/elsewhere/Manifest.toml"; cp "$M/env_a/Project.toml" "$TMP/elsewhere/"
+rm -rf "$PD/env_a"; ln -s "$TMP/elsewhere" "$PD/env_a"
+OUT=$("$S" sync 2>&1); RC=$?
+check "manifest: symlinks: sync exit 0" "$RC" 0
+hasnt "manifest: symlinked old manifest not carried" "$PD/Manifest.toml"
+hasnt "manifest: manifest behind a symlinked old dir not carried" "$PD/env_a/Manifest.toml"
+has "manifest: test manifest still kept" "$PD/test/Manifest.toml" "stub for test"
+
 echo
 if [ "$fails" -eq 0 ]; then echo "all slurm gateway tests passed"; else echo "$fails slurm gateway test(s) failed"; fi
 [ "$fails" -eq 0 ]

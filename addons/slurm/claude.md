@@ -5,8 +5,8 @@ Run these inside the project folder:
 
 ```bash
 slurm info                          # current limits: check before submitting
-slurm instantiate                   # install Julia deps on the cluster (after Project/Manifest changes)
-slurm run hpc/job.sh time=60 gpus=1 cpus=8 mem=16 -- <args>   # sync code + submit
+slurm instantiate                   # install Julia deps on the cluster: first, and after Project.toml changes
+slurm run hpc/job.sh time=60 gpus=1 cpus=8 mem=16 -- <args>   # sync code + submit (after instantiate)
 slurm status                        # your jobs
 slurm log <jobid> 200               # last 200 lines of a job's output
 slurm fetch <jobid>                 # copy the job's *.jld2 files to data/<jobid>/
@@ -21,6 +21,11 @@ larger input as a file in the project. If `slurm` says the gateway must be reins
 
 Resources are set only through `time=` (minutes), `gpus=`, `gputype=`, `cpus=`, `mem=`
 (GB), `partition=`; `#SBATCH` lines are ignored. Jobs run offline: install everything with
-`slurm instantiate` first. Respect the limits from `slurm info`, and wait at least a minute
-between status checks. If a command fails with a missing configuration or SSH error,
-report it instead of trying to fix it.
+`slurm instantiate` first, then `slurm run`. Later syncs keep the cluster's manifests as
+long as a Project.toml stays the same; after changing one (adding a package, say), run
+`slurm instantiate` again before the next `slurm run`. If a job still fails with
+"Package X is required but does not seem to be installed" and `slurm sync` doesn't print
+`kept manifests`, the gateway is too old: tell the user it must be reinstalled. Respect
+the limits from `slurm info`, and wait at least a minute between status checks. If a
+command fails with a missing configuration or SSH error, report it instead of trying to
+fix it.
